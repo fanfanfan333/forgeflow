@@ -138,7 +138,7 @@ def _no_backoff(monkeypatch):
     monkeypatch.setattr(react_module, "backoff_delay", lambda *a, **k: 0.0)
 
 
-async def _drive(monkeypatch, script: list[dict], handler_calls: dict):
+async def _drive(monkeypatch, script: list[dict], handler_calls: dict, *, intent="检索并总结"):
     load_default_bindings()
 
     async def _fake_search(args, ctx):  # noqa: ANN001, ANN202
@@ -171,7 +171,7 @@ async def _drive(monkeypatch, script: list[dict], handler_calls: dict):
     monkeypatch.setattr(config_module, "get_settings", lambda: proxy)
     info = {"slot": "strong", "class": "_ScriptedModel", "llm_type": "ollama", "model": model.model}
     monkeypatch.setattr(orch, "_build_planner_models", lambda: (model, model, [info]))
-    task = TaskCreate(intent="检索并总结", workflow_type="generic", context={})
+    task = TaskCreate(intent=intent, workflow_type="generic", context={})
     bus = _RecordingBus()
     handle = await run_task(
         task, RequestContext(tenant_id="t-golden", user_id="u-1", role="admin"), bus=bus
@@ -300,3 +300,31 @@ async def test_golden_correction_cap_for_repeated_bad_args(monkeypatch) -> None:
     assert calls["n"] == 0, "the handler never ran"
     assert handle.status == "failed"
     assert len(model.calls) == 11
+
+
+@pytest.mark.parametrize("answer", ["对不起，我无法执行这个任务。", "Sorry, I can't complete this task."])
+async def test_bare_model_refusal_is_not_a_completed_run(monkeypatch, answer) -> None:
+    model, handle, _ = await _drive(monkeypatch, [{"content": answer, "tool_calls": []}], {"n": 0})
+    assert handle.status == "failed"
+    assert len(model.calls) == 1
+    assert handle.detail["llm"]["failure_code"] == "model_refusal"
+    assert handle.detail["llm"]["model_final_answer_text"] == answer
+    assert any("模型未完成" in item for item in handle.detail["errors"])
+
+
+async def test_answer_quoting_a_bare_refusal_remains_valid(monkeypatch) -> None:
+    answer = '原文引用：“对不起，我无法执行这个任务。”'
+    _, handle, _ = await _drive(monkeypatch, [{"content": answer, "tool_calls": []}], {"n": 0})
+    assert handle.status == "completed"
+    assert handle.detail["llm"]["final_answer"]["text"] == answer
+
+
+
+async def test_requested_refusal_phrase_is_a_valid_translation(monkeypatch) -> None:
+    answer = "对不起，我无法执行这个任务。"
+    _, handle, _ = await _drive(
+        monkeypatch, [{"content": answer, "tool_calls": []}], {"n": 0},
+        intent="请翻译：Sorry, I cannot perform this task.",
+    )
+    assert handle.status == "completed"
+    assert handle.detail["llm"]["final_answer"]["text"] == answer

@@ -214,8 +214,19 @@ async def _recall(
     try:
         from forgeflow.skills.registry import SkillRegistry
 
+        query_text = " ".join(intent.casefold().split())
         for hit in await SkillRegistry().retrieve(tenant_id, intent, k=k_skill):
             skill = hit.skill
+            skill_name = " ".join(skill.name.casefold().split())
+            # Catalog ranking always supplies top-K, even when no candidate is
+            # relevant. Injecting the bodies turns unrelated suggestions into
+            # execution instructions. Only automatic context recall uses this
+            # floor; a user-selected skill and catalog search remain unchanged.
+            named = len(skill_name) >= 2 and skill_name in query_text
+            semantically_relevant = hit.similarity is not None and hit.similarity >= min_similarity
+            lexical_fallback = hit.similarity is None and (hit.lexical_score or 0.0) > 0.0
+            if not (named or semantically_relevant or lexical_fallback):
+                continue
             text = f"{skill.name}: {skill.description}".strip(": ")
             candidates.append(
                 ContextSection(

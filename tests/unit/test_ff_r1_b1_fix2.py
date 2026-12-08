@@ -234,6 +234,8 @@ async def test_exhausted_failure_names_the_configured_model(monkeypatch) -> None
     )
 
     assert handle.status == "failed"
+    assert handle.detail["replans"] == 0
+    assert len([d for d in bus.of_type("run.error") if d.get("code") == "model_unavailable"]) == 1
     joined = "\n".join(str(e) for e in handle.detail["errors"])
     assert _CONFIGURED_MODEL in joined, f"configured model missing from errors: {joined}"
     assert "model_unavailable" in joined

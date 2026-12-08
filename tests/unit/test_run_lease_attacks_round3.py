@@ -273,6 +273,9 @@ def _child_env(data_dir: pathlib.Path, *, web_concurrency: str | None = None) ->
     env["FORGEFLOW_SINGLE_PROCESS_DEV"] = "1"
     env["STORAGE_BACKEND"] = "memory"
     env["FORGEFLOW_DATA_DIR"] = str(data_dir)
+    # This override is prioritized above FORGEFLOW_DATA_DIR by Settings.
+    # Prevent the child reusing the parent pytest process's already-held lock.
+    env["RESOURCE_STORE_ROOT"] = str(data_dir / "resources")
     env["PYTHONPATH"] = str(_REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     if web_concurrency is not None:
         env["WEB_CONCURRENCY"] = web_concurrency

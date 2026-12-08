@@ -4043,7 +4043,6 @@ async def run_task(task: TaskCreate, ctx: RequestContext, **kwargs: Any) -> RunH
     # Execution evidence is server-owned, never accepted from submitted context.
     for key in ("tool_invocations", "llm_usage", "llm_runtime", "codeplane"):
         task.context.pop(key, None)
-    ctx._skill_read_versions = {key: tuple(value) for key, value in (getattr(task, "_recovery_state", None) or {}).get("skill_versions", {}).items()}
     from forgeflow.runtime.recovery import (
         RecoveryBlocked,
         RecoveryStore,
@@ -4066,34 +4065,8 @@ async def run_task(task: TaskCreate, ctx: RequestContext, **kwargs: Any) -> RunH
     recovery_token = None
     recovery_store = None
     recovery_id = kwargs.get("run_id")
-    # Evidence is not retained in recovery checkpoints; an interrupted handoff needs reconciliation.
-    if getattr(task, "_enable_recovery", False) and recovery_id and not task.context.get("handoff_results"):
-        recovery_store = RecoveryStore()
-        versions = input_versions(scope)
-        if restored and versions != restored.get("input_versions"):
-            raise RecoveryBlocked("输入文件版本已变化，禁止基于过期检查点继续")
-        initial = {"task": {"intent": task.intent, "title": task.title, "workflow_type": task.workflow_type,
-                            "context": dict(task.context)},
-                   "input_versions": versions, "budget": budget.snapshot(), "messages": [],
-                   "source_run_id": getattr(task, "_recovery_source", ""), "inflight": False,
-                   "evaluation_only": bool(getattr(task, "_functional_eval", False)),
-                   "unsupported": unsupported_reason(task.context, versions)}
-        if restored:
-            task.context["tool_invocations"] = restored.get("tool_invocations", [])
-            task.context["llm_usage"] = restored.get("llm_usage", [])
-        task._recovery_session = (recovery_store, initial)
-        recovery_store.save(ctx.tenant_id, ctx.user_id, recovery_id, initial)
-        recovery_token = current_recovery.set((recovery_store, ctx.tenant_id, ctx.user_id, recovery_id))
-    token = current_input_scope.set(scope)
-    budget_token = current_budget.set(budget)
-    # Phase 9 B11 — lifecycle hooks: run_started once per call,
-    # run_finished once per call (success or failure).
     from forgeflow.runtime.lifecycle_hooks import run_lifecycle_hooks
 
-    await run_lifecycle_hooks(
-        "run_started",
-        {"intent": task.intent, "run_id": kwargs.get("run_id"), "tenant_id": getattr(ctx, "tenant_id", None), "user_id": getattr(ctx, "user_id", None)},
-    )
     # Run session lease (forgeflow.runtime.run_lease): a run may be
     # executed by exactly one worker at a time. Mint the run id up front
     # (_run_task accepts a pre-minted id) so the lease has a stable key
@@ -4123,7 +4096,6 @@ async def run_task(task: TaskCreate, ctx: RequestContext, **kwargs: Any) -> RunH
     # the very first step, and they need the tenant from the start.
     from forgeflow.runtime.event_log import register_run_tenant
 
-    register_run_tenant(lease_run_id, getattr(ctx, "tenant_id", None))
     lease_owner = kwargs.pop("lease_owner", None) or default_lease_owner()
     # Leasing is unconditional — there is no tenant-less skip (a
     # tenant-less run used to bypass the lease entirely, which the
@@ -4157,8 +4129,40 @@ async def run_task(task: TaskCreate, ctx: RequestContext, **kwargs: Any) -> RunH
     renew_task = asyncio.create_task(
         renew_lease_loop(lease_session, resolve_lease_renew_interval_seconds(task, lease_ttl))
     )
+    # Set caller-local state and publish the initial recovery row only once
+    # ownership is acquired; a rejected caller may share this task context
+    # with other work and the existing checkpoint belongs to the live owner.
+    token = current_input_scope.set(scope)
+    budget_token = current_budget.set(budget)
     deadline = None
+    started = False
     try:
+        register_run_tenant(lease_run_id, getattr(ctx, "tenant_id", None))
+        ctx._skill_read_versions = {key: tuple(value) for key, value in (getattr(task, "_recovery_state", None) or {}).get("skill_versions", {}).items()}
+        # Evidence is not retained in recovery checkpoints; an interrupted handoff needs reconciliation.
+        if getattr(task, "_enable_recovery", False) and recovery_id and not task.context.get("handoff_results"):
+            selected_recovery_store = RecoveryStore()
+            versions = input_versions(scope)
+            if restored and versions != restored.get("input_versions"):
+                raise RecoveryBlocked("输入文件版本已变化，禁止基于过期检查点继续")
+            initial = {"task": {"intent": task.intent, "title": task.title, "workflow_type": task.workflow_type,
+                                "context": dict(task.context)},
+                       "input_versions": versions, "budget": budget.snapshot(), "messages": [],
+                       "source_run_id": getattr(task, "_recovery_source", ""), "inflight": False,
+                       "evaluation_only": bool(getattr(task, "_functional_eval", False)),
+                       "unsupported": unsupported_reason(task.context, versions)}
+            if restored:
+                task.context["tool_invocations"] = restored.get("tool_invocations", [])
+                task.context["llm_usage"] = restored.get("llm_usage", [])
+            selected_recovery_store.save(ctx.tenant_id, ctx.user_id, recovery_id, initial)
+            recovery_store = selected_recovery_store
+            task._recovery_session = (recovery_store, initial)
+            recovery_token = current_recovery.set((recovery_store, ctx.tenant_id, ctx.user_id, recovery_id))
+        await run_lifecycle_hooks(
+            "run_started",
+            {"intent": task.intent, "run_id": lease_run_id, "tenant_id": getattr(ctx, "tenant_id", None), "user_id": getattr(ctx, "user_id", None)},
+        )
+        started = True
         try:
             deadline = asyncio.timeout(budget.remaining_seconds)
             async with deadline:
@@ -4172,53 +4176,53 @@ async def run_task(task: TaskCreate, ctx: RequestContext, **kwargs: Any) -> RunH
             {"run_id": getattr(handle, "run_id", None), "status": getattr(handle, "status", None), "tenant_id": getattr(ctx, "tenant_id", None), "user_id": getattr(ctx, "user_id", None)},
         )
         return handle
-    except Exception as exc:
-        await run_lifecycle_hooks(
-            "run_finished",
-            {"run_id": kwargs.get("run_id"), "error": str(exc), "tenant_id": getattr(ctx, "tenant_id", None), "user_id": getattr(ctx, "user_id", None)},
-        )
+    except (Exception, asyncio.CancelledError) as exc:
+        if started:
+            await run_lifecycle_hooks(
+                "run_finished",
+                {"run_id": lease_run_id, "error": str(exc) or type(exc).__name__, "tenant_id": getattr(ctx, "tenant_id", None), "user_id": getattr(ctx, "user_id", None)},
+            )
         raise
     finally:
-        # Stop renewal and release the lease (token-checked inside the
-        # store: a lease that was taken over is not ours to release).
-        # Cleanup failures are logged, never raised — they must not
-        # mask the run's own outcome; an unreleased lease just expires.
-        if renew_task is not None:
-            renew_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await renew_task
-        if lease_token is not None:
-            current_run_lease.reset(lease_token)
-        if lease_store is not None and lease is not None:
+        try:
+            snapshot = budget.snapshot()
+            recovery_error = None
             try:
-                await asyncio.to_thread(lease_store.release, lease)
-            except Exception:
-                logger.warning("run lease release failed | run=%s", lease_run_id, exc_info=True)
-        snapshot = budget.snapshot()
-        recovery_error = None
-        try:
-            if recovery_store is not None:
-                saved = recovery_store.get(ctx.tenant_id, ctx.user_id, recovery_id)["state"]
-                saved["budget"] = snapshot
-                record = get_run_store().get(recovery_id)
-                status = "complete" if record is not None and record.status == "completed" and record.outcome == "success" else "paused"
-                recovery_store.save(ctx.tenant_id, ctx.user_id, recovery_id, saved, status=status)
-        except Exception as exc:
-            recovery_error = exc
-        finally:
-            if recovery_token is not None:
-                current_recovery.reset(recovery_token)
-        task.context.setdefault("llm_runtime", {})["execution_budget"] = snapshot
-        try:
-            record = get_run_store().get(kwargs.get("run_id")) if kwargs.get("run_id") else None
+                if recovery_store is not None and not lease_session.lost:
+                    saved = recovery_store.get(ctx.tenant_id, ctx.user_id, recovery_id)["state"]
+                    saved["budget"] = snapshot
+                    record = get_run_store().get(recovery_id)
+                    status = "complete" if record is not None and record.status == "completed" and record.outcome == "success" else "paused"
+                    recovery_store.save(ctx.tenant_id, ctx.user_id, recovery_id, saved, status=status)
+            except Exception as exc:
+                recovery_error = exc
+            task.context.setdefault("llm_runtime", {})["execution_budget"] = snapshot
+            record = get_run_store().get(lease_run_id) if not lease_session.lost else None
             if record is not None and record.tenant_id == ctx.tenant_id and record.actor_user_id == ctx.user_id:
                 record.llm["execution_budget"] = snapshot
                 await persist_workspace_record(record)
+            if recovery_error is not None:
+                raise RecoveryBlocked("恢复日志未能持久保存，任务不能报告成功") from recovery_error
         finally:
+            if recovery_token is not None:
+                current_recovery.reset(recovery_token)
             current_budget.reset(budget_token)
             current_input_scope.reset(token)
-        if recovery_error is not None:
-            raise RecoveryBlocked("恢复日志未能持久保存，任务不能报告成功") from recovery_error
+            # Stop renewal and release the lease (token-checked inside the
+            # store: a lease that was taken over is not ours to release).
+            # Cleanup failures are logged, never raised — they must not
+            # mask the run's own outcome; an unreleased lease just expires.
+            if renew_task is not None:
+                renew_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renew_task
+            if lease_token is not None:
+                current_run_lease.reset(lease_token)
+            if lease_store is not None and lease is not None:
+                try:
+                    await asyncio.to_thread(lease_store.release, lease)
+                except Exception:
+                    logger.warning("run lease release failed | run=%s", lease_run_id, exc_info=True)
 
 
 def _drop_historical_errors(
@@ -4698,6 +4702,19 @@ async def _run_task(
 
         _lease_session = _current_run_lease.get()
         if _lease_session is not None and _lease_session.lost:
+            break
+        # A provider has either declined this request or exhausted its bounded
+        # call retries. Another orchestration attempt cannot repair its config
+        # and may repeat earlier tool work. Let the user explicitly try again.
+        llm_runtime = task.context.get("llm_runtime")
+        if isinstance(llm_runtime, dict) and llm_runtime.get("failure_code") in {
+            "model_unavailable",
+            "model_tool_calling_unsupported",
+            "ollama_model_not_found",
+            "ollama_model_init_failed",
+            "ollama_request_rejected",
+        }:
+            llm_runtime["replan_skip_reason"] = "provider_failure"
             break
         decision = decide_replan(verdict, attempt)
         await bus.emit(run_id, "replan", record_replan_event(decision))

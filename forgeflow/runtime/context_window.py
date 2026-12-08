@@ -175,6 +175,7 @@ def serialized(messages: list, schemas: list[dict]) -> str:
         ensure_ascii=False,
         sort_keys=True,
         default=str,
+        separators=(",", ":"),
     )
 
 
@@ -194,7 +195,8 @@ def prepare_request(messages: list, schemas: list[dict], ctx: Any, task: Any) ->
     settings = get_settings()
     runtime = task.context.get("llm_runtime", {}) if getattr(task, "context", None) else {}
     model_name = runtime.get("model") or settings.ollama_model
-    capacity = context_window_tokens(model_name, settings) - settings.agent_context_output_reserve
+    window_tokens = context_window_tokens(model_name, settings)
+    capacity = window_tokens - settings.agent_context_output_reserve
     runtime = task.context.get("llm_runtime", {})
     acceptance = runtime.get("acceptance")
     if acceptance and (
@@ -253,8 +255,15 @@ def prepare_request(messages: list, schemas: list[dict], ctx: Any, task: Any) ->
                     {call["id"] for call in first.tool_calls} if isinstance(first, AIMessage) else set()
                 )
                 results = {m.tool_call_id for m in group if isinstance(m, ToolMessage)}
-                protected = not calls or calls != results or index >= len(groups) - 2
-                text = json.dumps(messages_to_dict(group), ensure_ascii=False, default=str)
+                has_review_evidence = isinstance(first, AIMessage) and any(
+                    call.get("name") in _NEVER_MASK_TOOLS for call in first.tool_calls
+                )
+                protected = (
+                    not calls or calls != results or index >= len(groups) - 2 or has_review_evidence
+                )
+                text = json.dumps(
+                    messages_to_dict(group), ensure_ascii=False, default=str, separators=(",", ":")
+                )
                 chunks.append(
                     Chunk(
                         index,
@@ -303,7 +312,7 @@ def prepare_request(messages: list, schemas: list[dict], ctx: Any, task: Any) ->
         "estimated_input_tokens": after,
         "estimated_before_tokens": estimate,
         "output_reserve": settings.agent_context_output_reserve,
-        "context_capacity": settings.ollama_num_ctx,
+        "context_capacity": window_tokens,
         "request_hash": hashlib.sha256(final.encode()).hexdigest(),
         "compacted": receipt is not None,
         "history": receipt,

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import psycopg
 import pytest
@@ -69,8 +69,12 @@ def _now():
 
 
 def test_pg_enqueue_idempotent_and_tenant_scoped(store):
-    first = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1")
-    second = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1")
+    first = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1"
+    )
+    second = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1"
+    )
     assert first.id == second.id
     assert len(store.list_tasks(_TENANT)) == 1
     other = enqueue_task(store, tenant_id=_OTHER, owner_id="u1", task=_task(), idempotency_key="k1")
@@ -94,8 +98,7 @@ def test_pg_claim_fail_retry_dead(store):
     # Second attempt → dead.
     with psycopg.connect(_dsn()) as conn, conn.cursor() as cur:
         cur.execute(
-            "UPDATE task_queue SET next_attempt_at = now() - interval '1 second' "
-            "WHERE id = %s",
+            "UPDATE task_queue SET next_attempt_at = now() - interval '1 second' WHERE id = %s",
             (row.id,),
         )
         conn.commit()
@@ -109,7 +112,9 @@ def test_pg_claim_fail_retry_dead(store):
 
 def test_pg_concurrent_claims_are_disjoint(store):
     ids = [
-        enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key=f"k{i}").id
+        enqueue_task(
+            store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key=f"k{i}"
+        ).id
         for i in range(6)
     ]
     results: dict[str, list[str]] = {}
@@ -140,3 +145,38 @@ def test_pg_reap_and_complete(store):
     done = store.complete(_TENANT, row.id, "w2", "run-9")
     assert done.status == "done" and done.run_id == "run-9"
     assert store.list_tasks(_TENANT, status="done")[0].id == row.id
+
+
+def test_pg_running_lease_renewal_and_expiry_does_not_replay(store):
+    task = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="active"
+    )
+    assert store.claim("worker", limit=1, lease_seconds=30)
+    row = store.mark_running(_TENANT, task.id, "worker", run_id="prior-run")
+    assert row.run_id == "prior-run"
+    assert not store.renew_running_lease(_TENANT, task.id, "another-worker", lease_seconds=60)
+    assert store.renew_running_lease(_TENANT, task.id, "worker", lease_seconds=60)
+    assert store.get(_TENANT, task.id).lease_expires_at > row.lease_expires_at
+    with psycopg.connect(_dsn()) as conn:
+        conn.execute(
+            "UPDATE task_queue SET lease_expires_at = now() - interval '1 second' WHERE id = %s",
+            (task.id,),
+        )
+    assert store.reap_expired_leases() == 1
+    expired = store.get(_TENANT, task.id)
+    assert expired.status == "dead" and expired.run_id == "prior-run"
+    assert "outcome unknown" in expired.last_error
+    assert store.claim("another-worker", limit=1) == []
+
+
+def test_pg_terminal_failure_retains_run_link_without_retry(store):
+    task = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="error"
+    )
+    assert store.claim("worker", limit=1)
+    assert store.mark_running(_TENANT, task.id, "worker")
+    result = store.fail(
+        _TENANT, task.id, "worker", "Inspect the linked run.", retryable=False, run_id="failed-run"
+    )
+    assert result.status == "dead" and result.run_id == "failed-run" and result.attempts == 1
+    assert store.claim("worker", limit=1) == []

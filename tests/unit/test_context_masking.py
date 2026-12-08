@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 from forgeflow.config import get_settings
 from forgeflow.runtime.context_window import (
+    ContextWindowExceeded,
     _group_turns,
     _mask_old_observations,
     prepare_request,
@@ -205,3 +206,24 @@ async def test_mask_then_drop_keeps_originals_as_history(context):
         {"ref": ref["evidence_ref"], "content_hash": ref["content_hash"]}, ctx
     )
     assert "verified source" in read["content"]
+
+
+def test_review_evidence_that_cannot_fit_blocks_instead_of_being_dropped(context, monkeypatch):
+    ctx, task = context
+    monkeypatch.setattr(get_settings(), "ollama_num_ctx", 2048)
+    messages = [
+        HumanMessage(content="check the recorded result"),
+        AIMessage(content="", tool_calls=[{"name": "code.execute", "args": {}, "id": "review"}]),
+        ToolMessage(content="diff --git a/local b/local " * 220, tool_call_id="review"),
+        *(_turns(2, body="small result")[2:]),
+    ]
+    with pytest.raises(ContextWindowExceeded):
+        prepare_request(messages, [], ctx, task)
+
+
+def test_reported_context_capacity_matches_selected_model(context, monkeypatch):
+    ctx, task = context
+    monkeypatch.setattr(get_settings(), "model_context_tokens", {"selected:local": 8192})
+    task.context["llm_runtime"] = {"model": "selected:local"}
+    _, meta = prepare_request([HumanMessage(content="Summarize the report")], [], ctx, task)
+    assert meta["context_capacity"] == 8192

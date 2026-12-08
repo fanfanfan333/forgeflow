@@ -376,9 +376,15 @@ def _ollama_available(settings: Settings, *, policy: Any = None, sleep: Any = No
     are injectable for tests; passing an explicit policy bypasses the
     TTL cache read so a test measures the probe itself, not the cache.
     """
+    endpoint = settings.ollama_base_url.rstrip("/")
     now = time.monotonic()
-    if policy is None and now - float(_ollama_probe_cache["at"]) < _OLLAMA_PROBE_TTL_SECONDS:
-        return bool(_ollama_probe_cache["ok"])
+    cached = _ollama_probe_cache.copy()
+    if (
+        policy is None
+        and cached.get("endpoint") == endpoint
+        and now - float(cached["at"]) < _OLLAMA_PROBE_TTL_SECONDS
+    ):
+        return bool(cached["ok"])
 
     from forgeflow.runtime.retry_policy import StepPolicy, backoff_delay
 
@@ -393,8 +399,7 @@ def _ollama_available(settings: Settings, *, policy: Any = None, sleep: Any = No
         if attempt < attempts - 1:
             sleep_fn(backoff_delay(resolved_policy, attempt))
 
-    _ollama_probe_cache["at"] = now
-    _ollama_probe_cache["ok"] = ok
+    _ollama_probe_cache.update(at=time.monotonic(), ok=ok, endpoint=endpoint)
     return ok
 
 
