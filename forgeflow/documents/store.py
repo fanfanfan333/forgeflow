@@ -76,13 +76,30 @@ def _mkdir_parents(path: Path) -> list[Path]:
     return missing
 
 
+def _resolve_storage_path(path: Path) -> Path:
+    """Resolve a filesystem path even beyond the legacy Windows path limit."""
+    if os.name != "nt":
+        return path.resolve()
+    # The extended namespace requires absolute, normalized paths. Apply it
+    # before realpath so existing symlinks/junctions are still resolved for
+    # containment, and keep it on paths returned for IO, including downloads.
+    normal = os.path.abspath(path)
+    extended = "\\\\?\\"
+    if not normal.startswith(extended):
+        if normal.startswith("\\\\"):
+            normal = extended + "UNC\\" + normal[2:]
+        else:
+            normal = extended + normal
+    return Path(normal).resolve()
+
+
 def _is_within_project(path: Path) -> bool:
     """True when ``path`` resolves inside the ForgeFlow checkout."""
     try:
-        resolved = path.resolve()
+        resolved = _resolve_storage_path(path)
     except OSError:  # pragma: no cover — an unresolvable path is treated as unsafe
         return True
-    root = _PROJECT_ROOT.resolve()
+    root = _resolve_storage_path(_PROJECT_ROOT)
     return resolved == root or root in resolved.parents
 
 
@@ -99,12 +116,13 @@ class DocArtifactStore:
 
     @property
     def root(self) -> Path:
-        return self._root
+        # Maintenance callers walk the tree too, not just put/get.
+        return _resolve_storage_path(self._root) if os.name == "nt" else self._root
 
     def resolve(self, ref: str) -> Path:
         """Resolve a stored artifact reference without allowing a directory escape."""
-        path = self._path_for(ref).resolve()
-        if self._root.resolve() not in path.parents or not path.is_file():
+        path = self._path_for(ref)
+        if not path.is_file():
             raise ValueError("Artifact content unavailable")
         return path
 
@@ -112,8 +130,8 @@ class DocArtifactStore:
         rel = str(ref).replace("\\", "/")
         if not rel or rel.startswith("/") or ":" in rel or ".." in rel.split("/"):
             raise ValueError("产物引用必须来自已保存的结果，不能使用 URL 或绝对文件路径")
-        path = (self._root / rel).resolve()
-        if self._root.resolve() not in path.parents:
+        path = _resolve_storage_path(self._root / rel)
+        if _resolve_storage_path(self._root) not in path.parents:
             raise ValueError("产物引用超出当前存储范围")
         return path
 

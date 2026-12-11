@@ -113,6 +113,23 @@ class _IoRecorder:
         return next(i for i, e in enumerate(self.events) if e[0] == "replace")
 
 
+def test_put_fsyncs_file_before_atomic_replace(tmp_path, monkeypatch):
+    store = DocArtifactStore(root=tmp_path / "base")
+    recorder = _IoRecorder()
+    recorder.install(monkeypatch)
+    content = b"durable-file-bytes"
+    ref = store.put(content)
+
+    before_replace = [
+        Path(path).name
+        for index, path in recorder.fsync_timeline()
+        if index < recorder.replace_index()
+    ]
+    assert any(name.startswith(".tmp-") for name in before_replace)
+    assert store.get(ref) == content
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory fsync")
 def test_put_fsyncs_containing_directory_after_rename(tmp_path, monkeypatch):
     store = DocArtifactStore(root=tmp_path / "base")
     content = b"durable-bytes"
@@ -136,6 +153,7 @@ def test_put_fsyncs_containing_directory_after_rename(tmp_path, monkeypatch):
     assert store.get(ref) == content
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory fsync")
 def test_put_fsyncs_parents_of_newly_created_directories(tmp_path, monkeypatch):
     base = tmp_path / "deep" / "base"  # neither level exists yet
     store = DocArtifactStore(root=base)
@@ -165,6 +183,7 @@ def test_fsync_dir_skips_only_on_windows(tmp_path, monkeypatch):
     assert _fsync_dir(tmp_path) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory fsync")
 def test_put_propagates_directory_open_errors_on_posix(tmp_path, monkeypatch):
     """On POSIX an ``os.open`` failure on a directory (permissions,
     fd exhaustion, …) is a real error and must propagate out of put —
