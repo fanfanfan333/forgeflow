@@ -731,6 +731,34 @@ class ModelToolCallingUnsupportedError(Exception):
     ``bind_tools`` escape into the degradation path."""
 
 
+class OllamaRequestRejectedError(Exception):
+    """A permanent rejection from Ollama; do not execute a fallback plan."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+
+
+def _permanent_ollama_rejection(exc: Exception) -> OllamaRequestRejectedError | None:
+    # Ollama is an optional dependency; don't import its client on offline runs.
+    if not type(exc).__module__.startswith("ollama."):
+        return None
+    from ollama import ResponseError
+
+    if not isinstance(exc, ResponseError) or classify_error(exc)[1]:
+        return None
+    error = exc.error.lower() if isinstance(exc.error, str) else ""
+    if exc.status_code in (400, -1) and "does not support tools" in error:
+        return OllamaRequestRejectedError(
+            "model_tool_calling_unsupported", "模型不支持工具调用，请配置支持工具调用的模型。"
+        )
+    if exc.status_code == 404 and "model" in error and "not found" in error:
+        return OllamaRequestRejectedError(
+            "ollama_model_not_found", "Ollama 中未找到配置的模型，请检查模型标签或先下载模型。"
+        )
+    return OllamaRequestRejectedError("ollama_request_rejected", "Ollama 拒绝了模型请求，请检查模型和服务配置。")
+
+
 class ReactExecutor:
     """The generic, agent-agnostic ReAct closed-loop executor.
 
@@ -969,6 +997,14 @@ class ReactExecutor:
         strong, worker, models_info = _build_planner_models()
         primary = strong or worker
         alt = worker if strong is not None else None
+        # Two slots pointing at the same Ollama tag/daemon are not a fallback.
+        if alt is not None and primary is not None:
+            primary_info, alt_info = describe_model(primary), describe_model(alt)
+            if (
+                primary_info.get("llm_type") == alt_info.get("llm_type") == "chat-ollama"
+                and primary_info == alt_info
+            ):
+                alt = None
         full_allowlist = _plan_tool_allowlist(ctx.role)
         from forgeflow.mcp.client.registry import visible_tools
         full_allowlist = list(full_allowlist) + visible_tools(ctx.tenant_id, ctx.role)
@@ -1095,7 +1131,21 @@ class ReactExecutor:
         # is materialised here rather than left as a missing key.
         task.context.setdefault("tool_invocations", [])
 
+        configured_provider = str(getattr(self._settings(), "llm_provider", "") or "").strip().lower()
         if primary is None:
+            if configured_provider == "ollama":
+                model = self._configured_model_name(self._settings()) or "unknown"
+                message = f"无法初始化 Ollama 模型 {model}，请检查服务配置及 Ollama 客户端依赖。"
+                runtime_meta.update(
+                    terminated_by="ollama_model_init_failed",
+                    failure_code="ollama_model_init_failed",
+                    failure_reason="failed",
+                )
+                await bus.emit(run_id, "run.error", {
+                    "message": message, "reason": "failed", "code": "ollama_model_init_failed",
+                    "provider": "ollama", "model": model, "retryable": False,
+                })
+                return [], [message]
             if restricted_tools is not None:
                 return [], ["模型不可用，未执行受控子任务"]
             # No model could be built ⇒ honest deterministic degradation.
@@ -1950,9 +2000,17 @@ class ReactExecutor:
                         continue
                     if not ai_text.strip():
                         errors.append("模型未返回最终答复，请重试")
-                    from forgeflow.runtime.acceptance import assess
+                    from forgeflow.runtime.acceptance import (
+                        MODEL_REFUSAL_UNDELIVERED,
+                        assess,
+                        is_bare_model_refusal,
+                    )
 
                     acceptance = assess(requirements, self._records(task))
+                    verified_delivery = bool(acceptance["requirements"] and acceptance["complete"])
+                    if not verified_delivery and is_bare_model_refusal(ai_text, intent=str(task.intent)):
+                        runtime_meta["failure_code"] = "model_refusal"
+                        errors.append(MODEL_REFUSAL_UNDELIVERED)
                     runtime_meta["acceptance"] = acceptance
                     await bus.emit(run_id, "run.acceptance", acceptance)
                     unmet = [r for r in acceptance["requirements"]
@@ -2883,13 +2941,15 @@ class ReactExecutor:
                 )
                 _original = _exhausted[1]
                 message = (
-                    f"模型服务不可用（provider={_provider or 'unknown'}，model={_model_name}）："
-                    f"{type(_original).__name__}: {str(_original) or repr(_original)}"
-                    f"（已重试 {_exhausted[2]} 次，原因码 model_unavailable，可重试）"
+                    f"{'模型响应超时' if _exhausted[0] == 'timeout' else '模型服务不可用'}"
+                    f"（provider={_provider or 'unknown'}，model={_model_name}）："
+                    f"{type(_original).__name__}"
+                    f"（共尝试 {_exhausted[2]} 次，原因码 model_unavailable，可重试）"
                 )
                 runtime_meta["terminated_by"] = "model_unavailable"
                 runtime_meta["failure_reason"] = "failed_retryable"
                 runtime_meta["failure_code"] = "model_unavailable"
+                runtime_meta["model_error_kind"] = _exhausted[0]
                 await bus.emit(
                     run_id,
                     "run.error",
@@ -2900,9 +2960,23 @@ class ReactExecutor:
                         "retryable": True,
                         "provider": _provider or "unknown",
                         "model": _model_name,
+                        "error_kind": _exhausted[0],
                     },
                 )
                 partial = _planning.plan_from_records(self._records(task), run_id=run_id, attempt=attempt, source="react")
+                return self._steps_from_records(self._records(task), partial), [*errors, message]
+            if isinstance(exc, OllamaRequestRejectedError):
+                _stash_usage()
+                _model_name = describe_model(primary).get("model") or self._configured_model_name(self._settings())
+                message = f"{exc}（provider=ollama，model={_model_name or 'unknown'}，原因码 {exc.code}）"
+                runtime_meta.update(terminated_by=exc.code, failure_code=exc.code, failure_reason="failed")
+                await bus.emit(run_id, "run.error", {
+                    "message": message, "reason": "failed", "code": exc.code,
+                    "provider": "ollama", "model": _model_name, "retryable": False,
+                })
+                partial = _planning.plan_from_records(
+                    self._records(task), run_id=run_id, attempt=attempt, source="react"
+                )
                 return self._steps_from_records(self._records(task), partial), [*errors, message]
             if isinstance(exc, ModelToolCallingUnsupportedError):
                 _stash_usage()
@@ -3308,6 +3382,9 @@ class ReactExecutor:
             except Exception as exc:  # noqa: BLE001 — classified below
                 _kind, _retryable = classify_error(exc)
                 if not _retryable:
+                    rejected = _permanent_ollama_rejection(exc)
+                    if rejected is not None:
+                        raise rejected from exc
                     raise
                 if attempt >= policy.max_attempts:
                     # FF-R1 B1 — retries exhausted on a transient provider
@@ -3621,7 +3698,7 @@ class ReactExecutor:
             try:
                 return await bound.ainvoke(messages)
             except Exception as exc:  # noqa: BLE001 — any provider hiccup degrades
-                if bound_alt is None:
+                if bound_alt is None or _permanent_ollama_rejection(exc) is not None:
                     raise
                 logger.warning(
                     "ReAct runtime: primary model call failed (%s); retrying on the worker model",
@@ -3766,7 +3843,7 @@ class ReactExecutor:
                 _control_interrupted()
                 raise
             # 零帧外发 ⇒ 保持既有 ``bound_alt`` 降级语义**不变**。
-            if bound_alt is None:
+            if bound_alt is None or _permanent_ollama_rejection(exc) is not None:
                 raise
             logger.warning(
                 "ReAct runtime: primary model stream failed (%s) before any frame "

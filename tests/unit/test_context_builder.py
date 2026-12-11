@@ -147,3 +147,15 @@ async def test_build_context_offline_no_llm():
     assert bundle.tokens_used == 0
     assert bundle.sections == []
     assert bundle.hit_rate == 0.0
+
+
+async def test_unrelated_published_skill_does_not_become_a_task_instruction():
+    clear_memory_entries()
+    from forgeflow.skills.registry import SkillRegistry
+
+    tenant = _tenant()
+    await SkillRegistry().create(
+        tenant, "合同审查", "法务", description="自动识别合同风险点", status="published",
+    )
+    bundle = await build_context(tenant, "用一句中文总结仓库交付：十次全部准时")
+    assert not [section for section in bundle.sections if section["source"] == "skill"]

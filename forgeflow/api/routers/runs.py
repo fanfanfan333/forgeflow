@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import re
+from dataclasses import replace
 from collections.abc import AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -36,7 +37,7 @@ from forgeflow.runtime.orchestrator import (
     run_task,
 )
 from forgeflow.runtime.token_stream import get_token_registry
-from forgeflow.workspace.detail import sanitize_detail
+from forgeflow.workspace.detail import sanitize_detail, tool_output_was_redacted
 
 logger = logging.getLogger(__name__)
 
@@ -83,12 +84,65 @@ def _redact_tool_invocations(invs: object) -> object:
     return out
 
 
-async def _load_run(run_id: str, tenant: str):
+async def _queue_interruption_receipt(run_id: str, tenant: str, record):
+    """Project the known queue outcome without creating or replaying a workflow."""
+    from psycopg import InterfaceError, OperationalError
+
+    from forgeflow.queue.store import INTERRUPTED_RUN_DIAGNOSTIC, get_task_queue_store
+    from forgeflow.runtime.orchestrator import RunRecord
+
+    try:
+        row = await asyncio.to_thread(
+            get_task_queue_store().find_interrupted_run, tenant, run_id
+        )
+    except (OperationalError, InterfaceError, ConnectionError, TimeoutError):
+        # Preserve the existing owner-only, fail-closed contract when the
+        # optional receipt store cannot confirm any additional evidence.
+        logger.warning("Optional queue receipt lookup unavailable")
+        return record
+    if row is None:
+        return record
+    completed_at = row.updated_at.isoformat() if row.updated_at else None
+    if record is not None:
+        return replace(
+            record, status="interrupted", outcome="unknown", completed_at=completed_at,
+            errors=[*record.errors, INTERRUPTED_RUN_DIAGNOSTIC],
+        )
+    return RunRecord(
+        run_id=run_id,
+        thread_id="",
+        tenant_id=row.tenant_id,
+        actor_user_id=row.owner_id,
+        agent_id=None,
+        intent=str(row.task.get("intent") or ""),
+        workflow_type=str(row.task.get("workflow_type") or "generic"),
+        status="interrupted",
+        outcome="unknown",
+        steps=[],
+        errors=[INTERRUPTED_RUN_DIAGNOSTIC],
+        runtime_mode="",
+        total_tokens=None,
+        total_cost_usd=None,
+        detail_retained=False,
+        created_at=row.created_at.isoformat() if row.created_at else "",
+        completed_at=completed_at,
+    )
+
+
+async def _load_run(run_id: str, tenant: str, *, include_queue_receipt: bool = False):
     # INC40 — read-side, per-tenant backfill so a restart's persisted history is
     # available for THIS tenant (never pushed out by other tenants' newer rows).
     record = await load_run_header(tenant, run_id)
     # Tenant-scoped: a cross-tenant lookup behaves like "not found" (no leak).
-    if record is None or (record.tenant_id != tenant):
+    if record is not None and record.tenant_id != tenant:
+        raise HTTPException(status_code=404, detail="Run not found")
+    # Only the detail read can display a receipt. A queue row alone must not
+    # authorize an abort, checkpoint operation, or artifact read.
+    if include_queue_receipt and (
+        record is None or record.status in {"running", "queued", "pending"}
+    ):
+        record = await _queue_interruption_receipt(run_id, tenant, record)
+    if record is None:
         raise HTTPException(status_code=404, detail="Run not found")
     return record
 
@@ -100,7 +154,9 @@ async def _authorize_run_owner(
 ):
     run_id = request.path_params.get("run_id")
     if run_id:
-        record = await _load_run(run_id, tenant)
+        record = await _load_run(
+            run_id, tenant, include_queue_receipt=request.scope.get("endpoint") is get_run
+        )
         # Owner-only, deliberately: even a privileged role may not read
         # another user's run in the same tenant (pinned by
         # test_inc56_task_owner_isolation and the enterprise admission
@@ -221,7 +277,7 @@ async def get_platform_model_status(tenant: str = Depends(resolve_tenant)):
 @router.get("/{run_id}", response_model=RunDetailResponse)
 async def get_run(run_id: str, tenant: str = Depends(resolve_tenant)):
     """Fetch a run's detail (tenant-scoped)."""
-    record = await _load_run(run_id, tenant)
+    record = await _load_run(run_id, tenant, include_queue_receipt=True)
     # FF-R1 P5-FIX — every detail field below passes the ONE
     # sanitizer (``sanitize_detail``), whatever the record's
     # provenance (live run store, restart hydration, persisted
@@ -267,6 +323,7 @@ async def get_run(run_id: str, tenant: str = Depends(resolve_tenant)):
         # INC12 A1 — the run's real tool invocations. ``getattr`` keeps a
         # pre-INC12 record (no attribute) from breaking the endpoint; it
         # degrades honestly to ``[]`` rather than inventing anything.
+        tool_output_redacted=tool_output_was_redacted(record),
         tool_invocations=sanitize_detail(
             _redact_tool_invocations(list(getattr(record, "tool_invocations", None) or []))
         ),

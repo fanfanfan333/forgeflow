@@ -431,6 +431,8 @@ def _record_from_header(header: WorkspaceRunRecord) -> Any:
         errors=[],
         created_at=header.created_at,
         completed_at=header.completed_at,
+        total_tokens=None,
+        total_cost_usd=None,
         workflow_type=header.workflow_type,
         session_id=header.session_id,
         parent_run_id=header.parent_run_id,

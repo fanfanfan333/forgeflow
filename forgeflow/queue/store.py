@@ -69,6 +69,9 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_LEASE_SECONDS = 120
 DEFAULT_BACKOFF_BASE_SECONDS = 30
 DEFAULT_BACKOFF_CAP_SECONDS = 3600
+INTERRUPTED_RUN_DIAGNOSTIC = (
+    "Queue lease expired during execution; outcome unknown. Inspect the run before retrying."
+)
 
 
 def backoff_delay(
@@ -150,6 +153,8 @@ class TaskQueueStore(Protocol):
 
     def get(self, tenant_id: str, task_id: str) -> QueuedTask | None: ...
 
+    def find_interrupted_run(self, tenant_id: str, run_id: str) -> QueuedTask | None: ...
+
     def list_tasks(
         self,
         tenant_id: str,
@@ -167,7 +172,13 @@ class TaskQueueStore(Protocol):
         now: datetime | None = None,
     ) -> list[QueuedTask]: ...
 
-    def mark_running(self, tenant_id: str, task_id: str, worker_id: str) -> QueuedTask | None: ...
+    def mark_running(
+        self, tenant_id: str, task_id: str, worker_id: str, *, run_id: str | None = None
+    ) -> QueuedTask | None: ...
+
+    def renew_running_lease(
+        self, tenant_id: str, task_id: str, worker_id: str, *, lease_seconds: int
+    ) -> bool: ...
 
     def complete(
         self, tenant_id: str, task_id: str, worker_id: str, run_id: str
@@ -181,6 +192,8 @@ class TaskQueueStore(Protocol):
         error: str,
         *,
         now: datetime | None = None,
+        retryable: bool = True,
+        run_id: str | None = None,
     ) -> QueuedTask | None: ...
 
     def reap_expired_leases(self, *, now: datetime | None = None) -> int: ...
@@ -272,6 +285,22 @@ class InMemoryTaskQueueStore:
                 return None
             return row
 
+    def find_interrupted_run(self, tenant_id: str, run_id: str) -> QueuedTask | None:
+        if not tenant_id or not run_id:
+            return None
+        with self._lock:
+            return next(
+                (
+                    row
+                    for row in self._rows.values()
+                    if row.tenant_id == tenant_id
+                    and row.run_id == run_id
+                    and row.status == "dead"
+                    and row.last_error == INTERRUPTED_RUN_DIAGNOSTIC
+                ),
+                None,
+            )
+
     def list_tasks(
         self,
         tenant_id: str,
@@ -326,20 +355,35 @@ class InMemoryTaskQueueStore:
         if row.claimed_by != worker_id:
             return None
         at = now or _utcnow()
-        if row.lease_expires_at is not None and row.lease_expires_at <= at:
+        if row.lease_expires_at is None or row.lease_expires_at <= at:
             return None
         if row.status not in ("claimed", "running"):
             return None
         return row
 
-    def mark_running(self, tenant_id: str, task_id: str, worker_id: str) -> QueuedTask | None:
+    def mark_running(
+        self, tenant_id: str, task_id: str, worker_id: str, *, run_id: str | None = None
+    ) -> QueuedTask | None:
         with self._lock:
             row = self._leased_row(tenant_id, task_id, worker_id)
-            if row is None:
+            if row is None or row.status != "claimed":
                 return None
             row.status = "running"
+            row.run_id = run_id
             row.updated_at = _utcnow()
             return row
+
+    def renew_running_lease(
+        self, tenant_id: str, task_id: str, worker_id: str, *, lease_seconds: int
+    ) -> bool:
+        with self._lock:
+            now = _utcnow()
+            row = self._leased_row(tenant_id, task_id, worker_id, now=now)
+            if row is None or row.status != "running":
+                return False
+            row.lease_expires_at = now + timedelta(seconds=max(1, int(lease_seconds)))
+            row.updated_at = now
+            return True
 
     def complete(
         self, tenant_id: str, task_id: str, worker_id: str, run_id: str
@@ -363,6 +407,8 @@ class InMemoryTaskQueueStore:
         error: str,
         *,
         now: datetime | None = None,
+        retryable: bool = True,
+        run_id: str | None = None,
     ) -> QueuedTask | None:
         at = now or _utcnow()
         with self._lock:
@@ -374,7 +420,9 @@ class InMemoryTaskQueueStore:
             row.claimed_by = None
             row.lease_expires_at = None
             row.updated_at = at
-            if row.attempts >= row.max_attempts:
+            if run_id is not None:
+                row.run_id = run_id
+            if not retryable or row.attempts >= row.max_attempts:
                 row.status = "dead"
             else:
                 row.status = "failed"
@@ -390,7 +438,12 @@ class InMemoryTaskQueueStore:
                     continue
                 if row.lease_expires_at is None or row.lease_expires_at > at:
                     continue
-                row.status = "queued"
+                if row.status == "running":
+                    row.status = "dead"
+                    row.attempts += 1
+                    row.last_error = INTERRUPTED_RUN_DIAGNOSTIC
+                else:
+                    row.status = "queued"
                 row.claimed_by = None
                 row.lease_expires_at = None
                 row.updated_at = at
@@ -414,8 +467,8 @@ class PostgresTaskQueueStore:
     """The real ``task_queue`` table (migration ``046``) via ``psycopg``.
 
     Phase 9 B9 durability tier "durable": rows survive process
-    restarts, so a worker crash mid-run is recovered by lease reap
-    instead of losing the request.
+    restarts. Reap retries a claim that never started, but keeps expired
+    in-flight work terminal for reconciliation rather than repeating it.
     """
 
     durability = "durable"
@@ -482,6 +535,18 @@ class PostgresTaskQueueStore:
         if row is None:
             return None
         return _row_to_task(dict(zip(_COLUMN_NAMES, row, strict=True)))
+
+    def find_interrupted_run(self, tenant_id: str, run_id: str) -> QueuedTask | None:
+        if not tenant_id or not run_id:
+            return None
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_COLUMNS} FROM task_queue "
+                "WHERE tenant_id = %s AND run_id = %s AND status = 'dead' AND last_error = %s",
+                (tenant_id, run_id, INTERRUPTED_RUN_DIAGNOSTIC),
+            )
+            row = cur.fetchone()
+        return _row_to_task(dict(zip(_COLUMN_NAMES, row, strict=True))) if row else None
 
     def list_tasks(
         self,
@@ -550,20 +615,34 @@ class PostgresTaskQueueStore:
         )
         return cur.fetchone() is not None
 
-    def mark_running(self, tenant_id: str, task_id: str, worker_id: str) -> QueuedTask | None:
+    def mark_running(
+        self, tenant_id: str, task_id: str, worker_id: str, *, run_id: str | None = None
+    ) -> QueuedTask | None:
         with self._connect() as conn, conn.cursor() as cur:
-            if not self._leased_row_id(cur, tenant_id, task_id, worker_id):
-                conn.commit()
-                return None
             cur.execute(
-                "UPDATE task_queue SET status = 'running', updated_at = now() "
-                "WHERE id = %s AND tenant_id = %s "
+                "UPDATE task_queue SET status = 'running', run_id = %s, updated_at = now() "
+                "WHERE id = %s AND tenant_id = %s AND claimed_by = %s "
+                "AND status = 'claimed' AND lease_expires_at > now() "
                 f"RETURNING {_COLUMNS}",
-                (task_id, tenant_id),
+                (run_id, task_id, tenant_id, worker_id),
             )
             row = cur.fetchone()
             conn.commit()
         return _row_to_task(dict(zip(_COLUMN_NAMES, row, strict=True))) if row else None
+
+    def renew_running_lease(
+        self, tenant_id: str, task_id: str, worker_id: str, *, lease_seconds: int
+    ) -> bool:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE task_queue SET lease_expires_at = now() + (%s * interval '1 second'), "
+                "updated_at = now() WHERE id = %s AND tenant_id = %s AND claimed_by = %s "
+                "AND status = 'running' AND lease_expires_at > now()",
+                (max(1, int(lease_seconds)), task_id, tenant_id, worker_id),
+            )
+            renewed = cur.rowcount == 1
+            conn.commit()
+        return renewed
 
     def complete(
         self, tenant_id: str, task_id: str, worker_id: str, run_id: str
@@ -591,6 +670,8 @@ class PostgresTaskQueueStore:
         error: str,
         *,
         now: datetime | None = None,
+        retryable: bool = True,
+        run_id: str | None = None,
     ) -> QueuedTask | None:
         at = now or _utcnow()
         with self._connect() as conn, conn.cursor() as cur:
@@ -607,23 +688,24 @@ class PostgresTaskQueueStore:
                 return None
             attempts = int(found[0]) + 1
             max_attempts = int(found[1])
-            if attempts >= max_attempts:
+            if not retryable or attempts >= max_attempts:
                 cur.execute(
                     "UPDATE task_queue SET status = 'dead', attempts = %s, "
-                    "last_error = %s, claimed_by = NULL, lease_expires_at = NULL, "
+                    "last_error = %s, run_id = COALESCE(%s, run_id), "
+                    "claimed_by = NULL, lease_expires_at = NULL, "
                     "updated_at = now() WHERE id = %s AND tenant_id = %s "
                     f"RETURNING {_COLUMNS}",
-                    (attempts, str(error)[:2000], task_id, tenant_id),
+                    (attempts, str(error)[:2000], run_id, task_id, tenant_id),
                 )
             else:
                 retry_at = at + backoff_delay(attempts)
                 cur.execute(
                     "UPDATE task_queue SET status = 'failed', attempts = %s, "
-                    "last_error = %s, next_attempt_at = %s, "
+                    "last_error = %s, next_attempt_at = %s, run_id = COALESCE(%s, run_id), "
                     "claimed_by = NULL, lease_expires_at = NULL, "
                     "updated_at = now() WHERE id = %s AND tenant_id = %s "
                     f"RETURNING {_COLUMNS}",
-                    (attempts, str(error)[:2000], retry_at, task_id, tenant_id),
+                    (attempts, str(error)[:2000], retry_at, run_id, task_id, tenant_id),
                 )
             row = cur.fetchone()
             conn.commit()
@@ -635,10 +717,14 @@ class PostgresTaskQueueStore:
         # store and is ignored here.
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE task_queue SET status = 'queued', claimed_by = NULL, "
-                "lease_expires_at = NULL, updated_at = now() "
+                "UPDATE task_queue SET "
+                "status = CASE WHEN status = 'running' THEN 'dead' ELSE 'queued' END, "
+                "attempts = attempts + CASE WHEN status = 'running' THEN 1 ELSE 0 END, "
+                "last_error = CASE WHEN status = 'running' THEN %s ELSE last_error END, "
+                "claimed_by = NULL, lease_expires_at = NULL, updated_at = now() "
                 "WHERE status IN ('claimed', 'running') "
-                "AND lease_expires_at IS NOT NULL AND lease_expires_at <= now()"
+                "AND lease_expires_at IS NOT NULL AND lease_expires_at <= now()",
+                (INTERRUPTED_RUN_DIAGNOSTIC,),
             )
             reaped = cur.rowcount
             conn.commit()

@@ -67,6 +67,7 @@ type RunLike = {
   steps: StepLike[]
   errors: string[]
   tool_invocations: Record<string, unknown>[]
+  tool_output_redacted?: boolean
   artifacts: Artifact[]
   session_id: string
   parent_run_id: string | null
@@ -79,6 +80,7 @@ type Cfg = {
   sseBody: string | null
   steps: StepLike[]
   tools: Record<string, unknown>[]
+  toolOutputRedacted?: boolean
   skills: { id: string; version: string; name: string }[]
   artifacts: Artifact[]
   /** `/tasks` 左列 seed（含详情）；默认空 ⇒ 「近期任务」诚实空态。 */
@@ -128,6 +130,7 @@ function makeRun(over: Partial<RunLike> & { run_id: string }): RunLike {
     steps: over.steps ?? [],
     errors: over.errors ?? [],
     tool_invocations: over.tool_invocations ?? [],
+    tool_output_redacted: over.tool_output_redacted,
     artifacts: over.artifacts ?? [],
     session_id: over.session_id ?? '',
     parent_run_id: over.parent_run_id ?? null,
@@ -219,6 +222,7 @@ async function stub(page: Page) {
           experience_id: null,
           runtime_mode: 'llm',
           tool_invocations: cfg.tools,
+          tool_output_redacted: cfg.toolOutputRedacted,
           codeplane: { injected: { skills: cfg.skills, memory: [] } },
           artifacts: cfg.artifacts,
           session_id: 'sess-1',
@@ -442,4 +446,39 @@ test.describe('INC43 T05 —— 诚实性 + testid 零回归', () => {
     await expect(empty).toHaveText('暂无生成结果')
     await expect(page.getByTestId('artifact-card')).toHaveCount(0)
   })
+})
+
+
+test('tool output privacy: home shows a neutral notice even without an answer', async ({ page }) => {
+  await bootHome(page, {
+    status: 'completed',
+    sseBody: sse([frame('run.completed', {}, 1)]),
+    toolOutputRedacted: true,
+  })
+  await send(page, INTENT)
+  const notice = page.getByTestId('tool-output-privacy-notice')
+  await expect(notice).toBeVisible()
+  await expect(notice).toHaveAttribute('role', 'status')
+  await expect(notice).toHaveText('部分工具结果已按隐私规则脱敏，结果可能不完整。')
+  await expect(page.getByTestId('chat-agent-reply')).toHaveCount(0)
+})
+
+test('tool output privacy: retained completed run shows the same notice', async ({ page }) => {
+  await bootRoute(page, '/tasks', {
+    tasksRuns: [makeRun({ run_id: 'run_redacted', tool_output_redacted: true })],
+  })
+  await expect(page.getByTestId('result-layer')).toBeVisible()
+  await expect(page.getByTestId('tool-output-privacy-notice')).toBeVisible()
+})
+
+test('tool output privacy: a grade alone does not produce a notice', async ({ page }) => {
+  await bootRoute(page, '/tasks', {
+    tasksRuns: [makeRun({
+      run_id: 'run_only_classified',
+      tool_output_redacted: false,
+      tool_invocations: [{ tool: 'textfile.inspect', status: 'ok', grade: { post: { level: 'high' } } }],
+    })],
+  })
+  await expect(page.getByTestId('artifact-empty')).toBeVisible()
+  await expect(page.getByTestId('tool-output-privacy-notice')).toHaveCount(0)
 })

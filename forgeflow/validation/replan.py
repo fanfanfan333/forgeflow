@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from forgeflow.config import get_settings
+from forgeflow.runtime.acceptance import MODEL_REFUSAL_UNDELIVERED
 from forgeflow.validation.validator import Verdict, _get  # noqa: PLC2701 — same package helper
 
 
@@ -44,6 +45,9 @@ def decide_replan(
 
     if verdict.success:
         return ReplanDecision(False, attempt, limit, False, "run succeeded — no replan needed")
+
+    if MODEL_REFUSAL_UNDELIVERED in verdict.reasons:
+        return ReplanDecision(False, attempt, limit, False, "model refused; no automatic replan")
 
     if attempt < limit:
         return ReplanDecision(

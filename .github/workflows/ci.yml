@@ -25,6 +25,23 @@ permissions:
   contents: read
 
 jobs:
+  windows-artifact-paths:
+    name: Windows artifact path regression
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      TESTRELIC_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install dev toolchain
+        run: python -m pip install -e '.[dev,ollama]'
+      - name: Verify long Windows paths, scope checks, and atomic file writes
+        run: python -m pytest tests/unit/test_doc_store_windows_paths.py tests/unit/test_blob_durability_and_gc.py -q
+
   tenant-security:
     name: real PostgreSQL isolation + shared Redis limits
     runs-on: ubuntu-latest

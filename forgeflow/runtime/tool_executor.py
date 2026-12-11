@@ -86,7 +86,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Callable
 
 from forgeflow.config import get_settings
 from forgeflow.runtime.tool_registry import resolve
@@ -157,7 +157,7 @@ def _is_sensitive_key(key: Any) -> bool:
     return any(part in normalized for part in _SENSITIVE_KEY_PARTS)
 
 
-def sanitize_text(text: Any) -> str:
+def sanitize_text(text: Any, *, on_redaction: Callable[[], None] | None = None) -> str:
     """The ONE text sanitizer for every ToolExecutor exit (FF-R1 B6-FIX2).
 
     Masks, in order: configured secret values; credential-shaped
@@ -169,7 +169,8 @@ def sanitize_text(text: Any) -> str:
     """
     from forgeflow.connectors.email import redact_secrets
 
-    out = redact_secrets(str(text))
+    masked = redact_secrets(str(text), on_redaction=on_redaction)
+    out = masked
     out = _JSON_PAIR_SHAPE.sub(r"\1***\2", out)
     out = _URL_USERINFO_SHAPE.sub(r"\1***@", out)
     out = _LOG_SECRET_SHAPE.sub("***", out)
@@ -186,10 +187,12 @@ def sanitize_text(text: Any) -> str:
                 out = out.replace(value, "***")
     except Exception:  # noqa: BLE001 — redaction must never break execution
         pass
+    if on_redaction and out != masked:
+        on_redaction()
     return out
 
 
-def sanitize_value(value: Any) -> Any:
+def sanitize_value(value: Any, *, on_redaction: Callable[[], None] | None = None) -> Any:
     """Recursively sanitize a payload value with :func:`sanitize_text`.
 
     Dict values under a sensitive key (password / passwd / token /
@@ -201,12 +204,17 @@ def sanitize_value(value: Any) -> Any:
     structurally and re-serialized only when that changed it.
     """
     if isinstance(value, dict):
-        return {
-            key: ("***" if _is_sensitive_key(key) and isinstance(item, str) else sanitize_value(item))
-            for key, item in value.items()
-        }
+        cleaned_dict = {}
+        for key, item in value.items():
+            if _is_sensitive_key(key) and isinstance(item, str):
+                if on_redaction and item and item != "***":
+                    on_redaction()
+                cleaned_dict[key] = "***"
+            else:
+                cleaned_dict[key] = sanitize_value(item, on_redaction=on_redaction)
+        return cleaned_dict
     if isinstance(value, (list, tuple)):
-        return [sanitize_value(item) for item in value]
+        return [sanitize_value(item, on_redaction=on_redaction) for item in value]
     if isinstance(value, str):
         stripped = value.strip()
         if stripped[:1] in ("{", "["):
@@ -215,10 +223,10 @@ def sanitize_value(value: Any) -> Any:
             except ValueError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                cleaned = sanitize_value(parsed)
+                cleaned = sanitize_value(parsed, on_redaction=on_redaction)
                 if cleaned != parsed:
                     return json.dumps(cleaned, ensure_ascii=False)
-        return sanitize_text(value)
+        return sanitize_text(value, on_redaction=on_redaction)
     return value
 
 
@@ -233,8 +241,14 @@ def _sanitize_invocation(invocation: ToolInvocation) -> ToolInvocation:
     invocation (the content grader's secret detection depends on it).
     Log lines sanitize at their own sites with the same functions.
     """
+    def note_output_redaction() -> None:
+        invocation.output_redacted = True
+
     if invocation.payload is not None:
-        invocation.payload = sanitize_value(invocation.payload)
+        invocation.payload = sanitize_value(
+            invocation.payload,
+            on_redaction=note_output_redaction if invocation.status == "ok" else None,
+        )
     if invocation.error:
         invocation.error = sanitize_value(invocation.error)
     if invocation.summary:
@@ -836,6 +850,8 @@ class ToolInvocation:
     #: reasons + text hash are persisted here for audit and for
     #: calibrating enforcement; the graded text itself is never stored.
     grade: dict[str, Any] | None = None
+    # A secret value was actually masked in successful output, not just classified.
+    output_redacted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-serialisable form (persisted on the run + emitted on events)."""
@@ -867,6 +883,7 @@ class ToolInvocation:
             "actor_role": self.actor_role,
             # Phase 5 — the content grades (pre/post verdicts).
             "grade": self.grade,
+            **({"output_redacted": True} if self.output_redacted else {}),
         }
 
 

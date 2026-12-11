@@ -6,14 +6,16 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "prebuild": "npm run test:unit",
+    "test:unit": "node --test scripts/check-run-stage-evidence.cjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.100.14",
-    "@tanstack/react-router": "^1.170.8",
-    "mermaid": "^11.16.0",
+    "@tanstack/react-router": "^1.171.0",
+    "mermaid": "^11.16.1",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "react-markdown": "^9.1.0",
@@ -35,5 +37,10 @@
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.59.2",
     "vite": "^8.0.12"
+  },
+  "overrides": {
+    "mermaid": {
+      "katex": "0.18.2"
+    }
   }
 }

@@ -25,7 +25,7 @@ import re
 import smtplib
 import ssl
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -76,10 +76,15 @@ class EmailDelivery:
         return payload
 
 
-_CREDENTIAL_PATTERN = re.compile(r"(?i)(password|passwd|pwd|token|secret|api[_-]?key)\s*[:=]\s*\S+")
+_CREDENTIAL_PATTERN = re.compile(r"(?i)(password|passwd|pwd|token|secret|api[_-]?key)\s*[:=]\s*(\S+)")
 
 
-def redact_secrets(text: Any, settings: Any | None = None) -> str:
+def redact_secrets(
+    text: Any,
+    settings: Any | None = None,
+    *,
+    on_redaction: Callable[[], None] | None = None,
+) -> str:
     """Strip credential material from a diagnostic string (P4-FIX).
 
     SMTP servers and auth libraries happily echo credentials back in
@@ -99,9 +104,17 @@ def redact_secrets(text: Any, settings: Any | None = None) -> str:
             if hasattr(password, "get_secret_value")
             else str(password or "")
         )
-        if secret:
+        if secret and secret in out:
+            if on_redaction and secret != "***":
+                on_redaction()
             out = out.replace(secret, "***")
-    return _CREDENTIAL_PATTERN.sub(lambda m: f"{m.group(1)}=***", out)
+
+    def mask(match: re.Match[str]) -> str:
+        if on_redaction and match.group(2) != "***":
+            on_redaction()
+        return f"{match.group(1)}=***"
+
+    return _CREDENTIAL_PATTERN.sub(mask, out)
 
 
 class SmtpEmailSender:

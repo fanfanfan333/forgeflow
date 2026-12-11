@@ -6,6 +6,28 @@ import re
 from typing import Any
 
 
+MODEL_REFUSAL_UNDELIVERED = "模型未完成任务：只返回了拒绝说明，未给出实质答复。"
+_BARE_REFUSAL = re.compile(
+    r"(?:(?:对不起|抱歉)[，,]?\s*)?(?:我)?(?:无法|不能)(?:执行|完成|处理)"
+    r"(?:这个|该|此|这项|您的)?(?:任务|请求)[。.!！]?"
+    r"|(?:(?:sorry|i(?: am|'m) sorry),?\s+)?"
+    r"i\s+(?:cannot|can[’']t|am unable to)\s+(?:complete|perform|do|fulfill|comply with)"
+    r"\s+(?:(?:this|that|the|your)\s+)?(?:task|request)[.!]?",
+    flags=re.IGNORECASE,
+)
+
+
+def is_bare_model_refusal(text: str, *, intent: str) -> bool:
+    """Only match a standalone inability statement, not requested literal output."""
+    cleaned = text.strip()
+    statement = cleaned.rstrip("。.!！").casefold()
+    if not 0 < len(cleaned) <= 160 or statement in intent.casefold():
+        return False
+    if re.match(r"^\s*(?:请)?\s*(?:翻译|逐字复述|原样输出)|^\s*(?:please\s+)?translate\b", intent, re.I):
+        return False
+    return _BARE_REFUSAL.fullmatch(cleaned) is not None
+
+
 def pending_batch_cleanup(intent: str, requirements: list[dict], records: list[dict], tools: Any) -> list[dict]:
     """Finish explicit Office whitespace batches through the normal tool boundary."""
     from forgeflow.documents.whitespace import whitespace_only_request

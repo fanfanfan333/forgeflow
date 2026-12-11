@@ -120,11 +120,15 @@ export function detailToStages(detail: RunDetail): RunStage[] {
 
   return steps.map((step, i) => {
     const index = typeof step.index === 'number' ? step.index : i
-    // `step_id` is `"{run_id}:{attempt}:{index}"`, so matching on the trailing
-    // `:index` stays correct across replans (each attempt has its own trail).
-    const inv = invocations.find(
-      (v) => typeof v.step_id === 'string' && v.step_id.endsWith(`:${index}`),
-    )
+    // The index is reused on every replan. Only the full ID can associate a
+    // step with its own attempt's tool evidence. For old steps without IDs,
+    // show invocation evidence only if the index has exactly one candidate.
+    const match = step.step_id
+      ? invocations.find((v) => v.step_id === step.step_id)
+      : invocations.filter(
+          (v) => typeof v.step_id === 'string' && v.step_id.endsWith(`:${index}`),
+        )
+    const inv = Array.isArray(match) ? (match.length === 1 ? match[0] : undefined) : match
 
     const tool = step.tool ?? (typeof inv?.tool === 'string' ? inv.tool : '')
     const status = step.status ?? (typeof inv?.status === 'string' ? inv.status : undefined)
@@ -1300,6 +1304,28 @@ export function deriveDegradeNotice(
   // 下方既有逻辑，行为与既有调用**逐字一致**（两个新入参均为可选，向后兼容）。
   const cpNotice = codeplaneDegradeNotice(codeplane)
   if (cpNotice) return cpNotice
+  const failure = llm?.failure_code
+  let failureText: [string, string] | null = null
+  switch (failure) {
+    case 'model_unavailable':
+      failureText = llm?.model_error_kind === 'timeout'
+        ? ['模型响应超时', '检查模型服务负载后重试。']
+        : ['模型服务不可用', '检查模型服务是否启动、地址是否正确后重试。']
+      break
+    case 'ollama_model_not_found':
+      failureText = ['Ollama 中未找到配置的模型', '检查模型标签，或下载对应模型后重试。']
+      break
+    case 'model_tool_calling_unsupported':
+      failureText = ['当前模型不支持工具调用', '请改用支持工具调用的模型。']
+      break
+    case 'ollama_model_init_failed':
+    case 'ollama_request_rejected':
+      failureText = ['Ollama 模型无法运行', '检查模型、服务配置和客户端依赖。']
+      break
+  }
+  if (failureText) {
+    return { present: true, kind: 'degraded', label: failureText[0], detail: failureText[1], diagnostic: null }
+  }
   const raw = llm?.degraded
   // 缺失 / 非字符串 / 空串 ⇒ 先看**档位**：离线编排档也要如实说明「未启用模型驱动」。
   if (typeof raw !== 'string' || raw.trim() === '') {

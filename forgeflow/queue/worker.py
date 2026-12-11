@@ -9,12 +9,9 @@ but the ``role`` is server-resolved to ``service`` (the narrow
 "cron / dispatcher" identity, ``execute:workflows`` only), never
 taken from the queued payload — mirroring the events dispatcher.
 
-A crashed worker never loses a request: its claimed rows keep their
-lease only until ``lease_seconds`` passes, after which the next pass
-reaps them back to ``queued``. A worker whose lease expired mid-run
-cannot complete or fail the row (the store verifies ``claimed_by`` +
-a live lease), so a reaped-and-reclaimed row is executed by exactly
-one worker at a time.
+A running worker renews its queue lease. An expired claim that never
+started may be requeued. An expired running row is terminal with an
+unknown outcome: replaying it could repeat writes already performed.
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -37,6 +35,7 @@ from forgeflow.queue.store import (
     QueuedTask,
     get_task_queue_store,
 )
+from forgeflow.repositories.base import new_id
 
 logger = logging.getLogger(__name__)
 
@@ -116,8 +115,8 @@ class QueueWorker:
         self._run_task_fn = run_task_fn
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
-        self.passes: list[WorkerPassReport] = []
-        self.scheduler_passes: list[SchedulerPassReport] = []
+        self.passes: deque[WorkerPassReport] = deque(maxlen=256)
+        self.scheduler_passes: deque[SchedulerPassReport] = deque(maxlen=256)
 
     @property
     def store(self) -> Any:
@@ -172,6 +171,7 @@ class QueueWorker:
     def start(self) -> None:
         if self._task is not None:
             return
+        self._stop.clear()
         self._task = asyncio.create_task(self._loop())
         logger.info(
             "QueueWorker started | worker=%s poll=%ds lease=%ds batch=%d",
@@ -201,55 +201,100 @@ class QueueWorker:
         report = WorkerPassReport()
         store = self.store
         report.reaped = await asyncio.to_thread(store.reap_expired_leases)
-        claimed = await asyncio.to_thread(
-            store.claim,
-            self.worker_id,
-            limit=self.batch_size,
-            lease_seconds=self.lease_seconds,
-        )
-        report.claimed = len(claimed)
-        for row in claimed:
-            await self._execute_one(row, report)
+        # This consumer executes serially. Don't start the other rows' lease
+        # clocks while they are still waiting behind a potentially long run.
+        for _ in range(self.batch_size):
+            claimed = await asyncio.to_thread(
+                store.claim, self.worker_id, limit=1, lease_seconds=self.lease_seconds
+            )
+            if not claimed:
+                break
+            report.claimed += 1
+            await self._execute_one(claimed[0], report)
         self.passes.append(report)
         await self._beat({**report.to_dict(), **sched.to_dict()})
         return report
 
+    async def _renew_while_running(self, row: QueuedTask) -> None:
+        while True:
+            await asyncio.sleep(self.lease_seconds / 3)
+            try:
+                owned = await asyncio.to_thread(
+                    self.store.renew_running_lease,
+                    row.tenant_id,
+                    row.id,
+                    self.worker_id,
+                    lease_seconds=self.lease_seconds,
+                )
+            except Exception:  # noqa: BLE001 — unverifiable ownership is not enough to continue
+                logger.exception("Queue lease renewal failed for task %s", row.id)
+                return
+            if not owned:
+                return
+
     async def _execute_one(self, row: QueuedTask, report: WorkerPassReport) -> None:
         store = self.store
-        running = await asyncio.to_thread(store.mark_running, row.tenant_id, row.id, self.worker_id)
+        run_id = new_id()
+        running = await asyncio.to_thread(
+            store.mark_running, row.tenant_id, row.id, self.worker_id, run_id=run_id
+        )
         if running is None:
-            # Lease lost between claim and execution (reaped and
-            # re-claimed by another worker) — do not touch the row.
             report.skipped += 1
             return
+        execution = asyncio.create_task(self._run_task(running, run_id))
+        renewal = asyncio.create_task(self._renew_while_running(running))
         try:
-            handle = await self._run_task(row)
-        except Exception as exc:  # noqa: BLE001 — a failed run is a retry, not a crash
-            logger.warning(
-                "queue task %s failed (attempt %d): %s",
-                row.id,
-                row.attempts + 1,
-                exc,
-            )
-            failed = await asyncio.to_thread(
-                store.fail, row.tenant_id, row.id, self.worker_id, str(exc)
-            )
+            await asyncio.wait({execution, renewal}, return_when=asyncio.FIRST_COMPLETED)
+            if renewal.done():
+                # No claim of success or retry when ownership has been lost.
+                report.skipped += 1
+                return
+            try:
+                handle = execution.result()
+            except Exception as exc:  # noqa: BLE001 — preserve dispatcher exception retry policy
+                logger.warning("queue task %s raised (attempt %d)", row.id, row.attempts + 1)
+                failed = await asyncio.to_thread(
+                    store.fail,
+                    row.tenant_id,
+                    row.id,
+                    self.worker_id,
+                    str(exc) or type(exc).__name__,
+                )
+            else:
+                # An approval-gated run exists and is resumed via its own workflow;
+                # the queue dispatch is done, not an indication of human approval.
+                if getattr(handle, "status", "completed") in {"completed", "awaiting_approval"}:
+                    done = await asyncio.to_thread(
+                        store.complete, row.tenant_id, row.id, self.worker_id, handle.run_id
+                    )
+                    if done is None:
+                        report.skipped += 1
+                    else:
+                        report.done += 1
+                    return
+                # run_task can return a terminal failure after tools have run.
+                # Link to its evidence instead of treating it as success or replaying it.
+                failed = await asyncio.to_thread(
+                    store.fail,
+                    row.tenant_id,
+                    row.id,
+                    self.worker_id,
+                    "Workflow did not complete successfully. Inspect the linked run before retrying.",
+                    retryable=False,
+                    run_id=handle.run_id,
+                )
             if failed is None:
                 report.skipped += 1
             elif failed.status == "dead":
                 report.dead += 1
             else:
                 report.failed += 1
-            return
-        done = await asyncio.to_thread(
-            store.complete, row.tenant_id, row.id, self.worker_id, handle.run_id
-        )
-        if done is None:
-            report.skipped += 1
-        else:
-            report.done += 1
+        finally:
+            execution.cancel()
+            renewal.cancel()
+            await asyncio.gather(execution, renewal, return_exceptions=True)
 
-    async def _run_task(self, row: QueuedTask) -> Any:
+    async def _run_task(self, row: QueuedTask, run_id: str) -> Any:
         """Drive one queued task through the orchestrator.
 
         The run executes under the row's tenant scope (the
@@ -283,9 +328,10 @@ class QueueWorker:
             # (the chokepoint every queued run passes through).
             context=strip_reserved_context(task.get("context")),
         )
-        run_fn = self._run_task_fn or run_task
         with tenant_scope(row.tenant_id):
-            return await run_fn(declared, ctx)
+            if self._run_task_fn is not None:
+                return await self._run_task_fn(declared, ctx)
+            return await run_task(declared, ctx, run_id=run_id)
 
     async def _loop(self) -> None:
         # Startup beat so the worker is visible in GET /queue/workers

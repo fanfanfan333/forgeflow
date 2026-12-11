@@ -7,6 +7,7 @@ stubbed ``run_task`` so no model or graph is involved.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -78,8 +79,12 @@ def test_backoff_delay_doubles_and_caps():
 
 
 def test_enqueue_idempotent_same_key_returns_same_row(store):
-    first = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1")
-    second = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1")
+    first = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1"
+    )
+    second = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1"
+    )
     assert first.id == second.id
     assert len(store.list_tasks(_TENANT)) == 1
 
@@ -111,8 +116,12 @@ def test_list_newest_first_and_status_filter(store):
 
 
 def test_claim_exclusive_and_oldest_due_first(store):
-    first = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1")
-    second = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k2")
+    first = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k1"
+    )
+    second = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="k2"
+    )
     # No explicit ``now``: the claim uses real time, so both rows
     # (enqueued just before) are due.
     claimed = store.claim("w1", limit=1, lease_seconds=120)
@@ -182,8 +191,9 @@ def test_reap_expired_lease_returns_row_to_queued(store):
 
 
 class _FakeHandle:
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, run_id: str, status: str = "completed") -> None:
         self.run_id = run_id
+        self.status = status
 
 
 async def _ok_run(task, ctx):
@@ -335,3 +345,85 @@ def test_get_task_queue_store_selector(monkeypatch):
     monkeypatch.setenv("POSTGRES_SYNC_URL", "postgresql+psycopg://u:p@localhost:5432/db")
     reset_task_queue_store()
     assert get_task_queue_store().durability == "durable"
+
+
+@pytest.mark.parametrize(
+    ("status", "queue_status"), [("failed", "dead"), ("awaiting_approval", "done")]
+)
+async def test_worker_preserves_non_success_run_status(store, status, queue_status):
+    task = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="run"
+    )
+    calls = 0
+
+    async def run(declared, ctx):
+        nonlocal calls
+        calls += 1
+        return _FakeHandle("linked-run", status)
+
+    worker = QueueWorker(store=store, run_task_fn=run)
+    await worker.run_once()
+    assert (await worker.run_once()).claimed == 0
+    assert calls == 1
+    row = store.get(_TENANT, task.id)
+    assert row.status == queue_status and row.run_id == "linked-run"
+    if status == "failed":
+        assert "Inspect the linked run" in row.last_error
+
+
+async def test_worker_renews_active_lease_and_does_not_preclaim_waiting_rows(store, monkeypatch):
+    first = enqueue_task(store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="a")
+    second = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="b"
+    )
+    renewed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    real_renew = store.renew_running_lease
+
+    def renew(*args, **kwargs):
+        ok = real_renew(*args, **kwargs)
+        loop.call_soon_threadsafe(renewed.set)
+        return ok
+
+    monkeypatch.setattr(store, "renew_running_lease", renew)
+    calls = 0
+
+    async def run(declared, ctx):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert store.get(_TENANT, second.id).status == "queued"
+            expiry = store.get(_TENANT, first.id).lease_expires_at
+            await asyncio.wait_for(renewed.wait(), timeout=2)
+            assert store.get(_TENANT, first.id).lease_expires_at > expiry
+        return _FakeHandle(f"run-{calls}")
+
+    worker = QueueWorker(store=store, run_task_fn=run)
+    worker.lease_seconds = 0.03  # Speed up heartbeat; store still has a real 1s minimum lease.
+    report = await worker.run_once()
+    assert report.done == 2 and report.skipped == 0
+
+
+async def test_renewal_loss_cancels_work_without_claiming_success(store, monkeypatch):
+    task = enqueue_task(
+        store, tenant_id=_TENANT, owner_id="u1", task=_task(), idempotency_key="lease"
+    )
+    cancelled = asyncio.Event()
+
+    async def run(declared, ctx):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(store, "renew_running_lease", lambda *args, **kwargs: False)
+    worker = QueueWorker(store=store, run_task_fn=run)
+    worker.lease_seconds = 0.03
+    report = await asyncio.wait_for(worker.run_once(), timeout=2)
+    assert cancelled.is_set()
+    assert report.skipped == 1 and report.done == report.failed == 0
+    row = store.get(_TENANT, task.id)
+    assert row.status == "running" and row.run_id
+    assert store.reap_expired_leases(now=_now() + timedelta(seconds=10)) == 1
+    assert row.status == "dead" and "outcome unknown" in row.last_error
+    assert store.claim("other", now=_now() + timedelta(days=1)) == []
