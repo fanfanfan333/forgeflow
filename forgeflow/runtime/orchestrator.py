@@ -2150,8 +2150,8 @@ class RunRecord:
     created_at: str
     completed_at: str | None = None
     experience_id: str | None = None
-    total_tokens: int = 0
-    total_cost_usd: float = 0.0
+    total_tokens: int | None = 0
+    total_cost_usd: float | None = 0.0
     cost_by_agent: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: Which executor produced the run — "llm" (Agent really used the provider)
     #: or "deterministic" (offline platform graph). Additive (INC4 §A).

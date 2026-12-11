@@ -154,6 +154,8 @@ type RunLike = {
     payload: unknown
   }[]
   runtime_mode?: string
+  total_tokens?: number | null
+  total_cost_usd?: number | null
   llm?: Record<string, unknown> | null
   codeplane?: Record<string, unknown>
 }
@@ -178,6 +180,8 @@ function detail(over: Partial<RunLike> & { run_id: string }): RunLike {
     plan: over.plan,
     tool_invocations: over.tool_invocations,
     runtime_mode: over.runtime_mode ?? 'deterministic',
+    total_tokens: over.total_tokens,
+    total_cost_usd: over.total_cost_usd,
     llm: over.llm ?? null,
     codeplane: over.codeplane,
   }
@@ -823,3 +827,27 @@ test.describe('INC39 结果层对话式完成态', () => {
     expect(call.body.context?.continued_from_artifact_ref).toBe(PRIMARY_REF)
   })
 })
+
+
+for (const [name, tokens, cost] of [['unknown', null, null], ['measured local', 137, 0]] as const) {
+  test('durable usage: ' + name + ' token and cost display', async ({ page }) => {
+    await boot(page, { runs: [detail({
+      run_id: 'fixture-run-usage',
+      runtime_mode: 'react',
+      llm: { models: [{ llm_type: 'chat-ollama', model: 'qwen-test' }] },
+      total_tokens: tokens,
+      total_cost_usd: cost,
+    })] })
+    await page.getByTestId('workspace-exec-detail').locator('summary').click()
+    await page.getByTestId('result-tab-cost').click()
+    const usage = page.getByTestId('result-cost')
+    await expect(usage).toBeVisible()
+    if (tokens === null) {
+      await expect(usage.getByText('Token 消耗')).toHaveCount(0)
+      await expect(usage.getByText('模型成本')).toHaveCount(0)
+    } else {
+      await expect(usage.getByText(String(tokens), { exact: true })).toBeVisible()
+      await expect(usage.getByText('$0.0000', { exact: true })).toBeVisible()
+    }
+  })
+}

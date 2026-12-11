@@ -570,3 +570,15 @@ async def test_latest_evaluation_breaks_created_at_ties_by_insertion_order():
     latest = await repo.get_evaluation_for(tenant, "cand-1")
     assert latest is not None
     assert latest.metrics["tag"] == "second"
+
+
+def test_unmeasured_token_count_does_not_become_a_zero_cost_benefit():
+    from forgeflow.skills.functional_evaluation import assess_benefit
+
+    known = {"case_id": "sample", "variant": "without_skill", "measured": True,
+             "trial_status": "completed", "passed": True, "total_tokens": 120}
+    unknown = {**known, "variant": "candidate", "measured": False, "total_tokens": None}
+    comparison = assess_benefit([known, unknown])
+    assert comparison["baseline_tokens"] == 120
+    assert comparison["candidate_tokens"] is None
+    assert not comparison["positive"] and not comparison["token_gain"]

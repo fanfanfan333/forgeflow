@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import contextlib
 import logging
 import re
@@ -83,12 +84,53 @@ def _redact_tool_invocations(invs: object) -> object:
     return out
 
 
+async def _queue_interruption_receipt(run_id: str, tenant: str, record):
+    """Project the known queue outcome without creating or replaying a workflow."""
+    from forgeflow.queue.store import INTERRUPTED_RUN_DIAGNOSTIC, get_task_queue_store
+    from forgeflow.runtime.orchestrator import RunRecord
+
+    row = await asyncio.to_thread(get_task_queue_store().find_interrupted_run, tenant, run_id)
+    if row is None:
+        return record
+    completed_at = row.updated_at.isoformat() if row.updated_at else None
+    if record is not None:
+        return replace(
+            record, status="interrupted", outcome="unknown", completed_at=completed_at,
+            errors=[*record.errors, INTERRUPTED_RUN_DIAGNOSTIC],
+        )
+    return RunRecord(
+        run_id=run_id,
+        thread_id="",
+        tenant_id=row.tenant_id,
+        actor_user_id=row.owner_id,
+        agent_id=None,
+        intent=str(row.task.get("intent") or ""),
+        workflow_type=str(row.task.get("workflow_type") or "generic"),
+        status="interrupted",
+        outcome="unknown",
+        steps=[],
+        errors=[INTERRUPTED_RUN_DIAGNOSTIC],
+        runtime_mode="",
+        total_tokens=None,
+        total_cost_usd=None,
+        detail_retained=False,
+        created_at=row.created_at.isoformat() if row.created_at else "",
+        completed_at=completed_at,
+    )
+
+
 async def _load_run(run_id: str, tenant: str):
     # INC40 — read-side, per-tenant backfill so a restart's persisted history is
     # available for THIS tenant (never pushed out by other tenants' newer rows).
     record = await load_run_header(tenant, run_id)
     # Tenant-scoped: a cross-tenant lookup behaves like "not found" (no leak).
-    if record is None or (record.tenant_id != tenant):
+    if record is not None and record.tenant_id != tenant:
+        raise HTTPException(status_code=404, detail="Run not found")
+    # Very early crashes can precede any persisted workspace header. Keep the
+    # queue's durable receipt reachable; router dependencies still enforce ownership.
+    if record is None or record.status in {"running", "queued", "pending"}:
+        record = await _queue_interruption_receipt(run_id, tenant, record)
+    if record is None:
         raise HTTPException(status_code=404, detail="Run not found")
     return record
 

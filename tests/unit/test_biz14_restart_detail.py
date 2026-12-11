@@ -127,3 +127,24 @@ def test_restore_does_not_overwrite_real_errors_with_stored_ones():
 
 def test_default_budget_is_bounded():
     assert MAX_DETAIL_BYTES == 128 * 1024
+
+
+def test_measured_usage_survives_a_process_boundary():
+    """The completed background run keeps its actual tokens and zero-dollar rate."""
+    live = _record(total_tokens=1234, total_cost_usd=0.0, completed_at="2026-11-22T00:00:01+00:00")
+    restored = _record_from_header(WorkspaceRunRecord.from_run_record(live))
+    assert restored.total_tokens == 1234
+    assert restored.total_cost_usd == 0.0
+
+
+def test_pre_usage_history_never_fabricates_zero():
+    header = WorkspaceRunRecord(
+        run_id="old-run",
+        tenant_id="fixture-tenant",
+        session_id="old-run",
+        status="completed",
+        outcome="success",
+    )
+    restored = _record_from_header(header)
+    assert restored.total_tokens is None
+    assert restored.total_cost_usd is None

@@ -406,7 +406,7 @@ async def evaluate_functionally(
                         )
                         measured = (
                             record.runtime_mode == "react"
-                            and record.total_tokens > 0
+                            and (record.total_tokens or 0) > 0
                             and not (record.llm or {}).get("degraded")
                         )
                         row.update(
@@ -492,12 +492,23 @@ def assess_benefit(rows: list[dict]) -> dict:
     )
     base_passed = sum(bool(row.get("passed")) for row in base.values())
     candidate_passed = sum(bool(row.get("passed")) for row in candidate.values())
-    base_tokens = sum(row.get("total_tokens", 0) for row in base.values())
-    candidate_tokens = sum(row.get("total_tokens", 0) for row in candidate.values())
+    def measured_token_total(trials: dict[str, dict]) -> int | None:
+        if not trials:
+            return None
+        total = 0
+        for row in trials.values():
+            tokens = row.get("total_tokens")
+            if not row.get("measured") or type(tokens) is not int or tokens <= 0:
+                return None
+            total += tokens
+        return total
+
+    base_tokens = measured_token_total(base)
+    candidate_tokens = measured_token_total(candidate)
     quality_gain = candidate_passed > base_passed
     token_gain = (
-        base_tokens > 0
-        and candidate_tokens > 0
+        base_tokens is not None
+        and candidate_tokens is not None
         and candidate_tokens <= base_tokens * 0.9
         and candidate_passed == len(candidate)
     )

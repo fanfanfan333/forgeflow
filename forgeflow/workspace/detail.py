@@ -22,6 +22,7 @@ Nothing here invents a value: every field is copied from the record.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -108,6 +109,20 @@ def tool_output_was_redacted(record: Any) -> bool:
     )
 
 
+def _recorded_usage(record: Any) -> dict[str, int | float]:
+    """Keep valid measured fields without giving provisional records fake zeroes."""
+    if not getattr(record, "completed_at", None):
+        return {}
+    tokens = getattr(record, "total_tokens", None)
+    cost = getattr(record, "total_cost_usd", None)
+    usage: dict[str, int | float] = {}
+    if type(tokens) is int and tokens >= 0:
+        usage["total_tokens"] = tokens
+    if type(cost) in (int, float) and cost >= 0 and math.isfinite(cost):
+        usage["total_cost_usd"] = float(cost)
+    return usage
+
+
 def build_detail(record: Any, *, max_bytes: int = MAX_DETAIL_BYTES) -> dict[str, Any]:
     """Project ``record``'s detail into a bounded, JSON-safe dict."""
     steps = [_pick(s, _STEP_KEYS) for s in (getattr(record, "steps", None) or [])][:_MAX_STEPS]
@@ -133,6 +148,7 @@ def build_detail(record: Any, *, max_bytes: int = MAX_DETAIL_BYTES) -> dict[str,
         "plan_source": str(getattr(record, "plan_source", "") or ""),
         "skills_used": [str(s) for s in (getattr(record, "skills_used", None) or [])][:50],
         "budget": _section(record, "llm").get("execution_budget") or {},
+        "usage": _recorded_usage(record),
         "truncated": False,
         "omitted": [],
     }
@@ -289,6 +305,18 @@ def restore_detail(record: Any, detail: dict[str, Any] | None) -> bool:
     skills = detail.get("skills_used")
     if isinstance(skills, list) and skills and not record.skills_used:
         record.skills_used = [str(s) for s in skills]
+    usage = detail.get("usage")
+    if isinstance(usage, dict):
+        tokens, cost = usage.get("total_tokens"), usage.get("total_cost_usd")
+        if record.total_tokens is None and type(tokens) is int and tokens >= 0:
+            record.total_tokens = tokens
+        if (
+            record.total_cost_usd is None
+            and type(cost) in (int, float)
+            and cost >= 0
+            and math.isfinite(cost)
+        ):
+            record.total_cost_usd = float(cost)
     budget = detail.get("budget")
     if isinstance(budget, dict) and budget:
         llm = dict(getattr(record, "llm", None) or {})
