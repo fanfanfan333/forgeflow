@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import psycopg
@@ -57,7 +57,12 @@ async def test_interrupted_queue_run_link_only_serves_owner_and_never_invents_ev
             and not receipt["steps"]
             and not receipt["tool_invocations"]
         )
+        lookup = Mock(wraps=queue.find_interrupted_run)
+        monkeypatch.setattr(queue, "find_interrupted_run", lookup)
         assert (await client.get(f"/runs/{run_id}/recovery")).status_code == 404
+        assert (await client.post(f"/runs/{run_id}/abort")).status_code == 404
+        assert (await client.get(f"/runs/{run_id}/artifacts/missing")).status_code == 404
+        lookup.assert_not_called()
 
         identity["user"] = "other-manager"
         assert (await client.get(f"/runs/{run_id}")).status_code == 404
@@ -65,7 +70,7 @@ async def test_interrupted_queue_run_link_only_serves_owner_and_never_invents_ev
         assert (await client.get(f"/runs/{run_id}")).status_code == 404
 
 
-async def test_supplemental_queue_connection_failure_keeps_known_run_and_unknown_retries(
+async def test_supplemental_queue_connection_failure_keeps_known_run_and_hides_unknown(
     monkeypatch,
 ):
     current = SimpleNamespace(tenant_id="fixture-tenant", status="running")
@@ -77,12 +82,14 @@ async def test_supplemental_queue_connection_failure_keeps_known_run_and_unknown
 
     queue = SimpleNamespace(find_interrupted_run=unavailable)
     monkeypatch.setattr("forgeflow.queue.store.get_task_queue_store", lambda: queue)
-    assert await runs._load_run("fixture-run", "fixture-tenant") is current
+    assert (
+        await runs._load_run("fixture-run", "fixture-tenant", include_queue_receipt=True) is current
+    )
 
     workspace_read.return_value = None
     with pytest.raises(HTTPException) as error:
-        await runs._load_run("fixture-run", "fixture-tenant")
-    assert error.value.status_code == 503
+        await runs._load_run("fixture-run", "fixture-tenant", include_queue_receipt=True)
+    assert error.value.status_code == 404
     assert "simulated test-only backend diagnostic" not in error.value.detail
 
 
@@ -95,4 +102,4 @@ async def test_unexpected_queue_lookup_programming_error_is_not_hidden(monkeypat
     queue = SimpleNamespace(find_interrupted_run=bug)
     monkeypatch.setattr("forgeflow.queue.store.get_task_queue_store", lambda: queue)
     with pytest.raises(TypeError, match="synthetic programmer error"):
-        await runs._load_run("fixture-run", "fixture-tenant")
+        await runs._load_run("fixture-run", "fixture-tenant", include_queue_receipt=True)

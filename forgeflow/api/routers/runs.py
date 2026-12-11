@@ -96,11 +96,10 @@ async def _queue_interruption_receipt(run_id: str, tenant: str, record):
             get_task_queue_store().find_interrupted_run, tenant, run_id
         )
     except (OperationalError, InterfaceError, ConnectionError, TimeoutError):
-        # The supplemental lookup cannot erase a known record or fabricate a
-        # not-found verdict. Do not return or log connection diagnostics.
-        if record is not None:
-            return record
-        raise HTTPException(status_code=503, detail="Run availability could not be verified yet") from None
+        # Preserve the existing owner-only, fail-closed contract when the
+        # optional receipt store cannot confirm any additional evidence.
+        logger.warning("Optional queue receipt lookup unavailable")
+        return record
     if row is None:
         return record
     completed_at = row.updated_at.isoformat() if row.updated_at else None
@@ -130,16 +129,18 @@ async def _queue_interruption_receipt(run_id: str, tenant: str, record):
     )
 
 
-async def _load_run(run_id: str, tenant: str):
+async def _load_run(run_id: str, tenant: str, *, include_queue_receipt: bool = False):
     # INC40 — read-side, per-tenant backfill so a restart's persisted history is
     # available for THIS tenant (never pushed out by other tenants' newer rows).
     record = await load_run_header(tenant, run_id)
     # Tenant-scoped: a cross-tenant lookup behaves like "not found" (no leak).
     if record is not None and record.tenant_id != tenant:
         raise HTTPException(status_code=404, detail="Run not found")
-    # Very early crashes can precede any persisted workspace header. Keep the
-    # queue's durable receipt reachable; router dependencies still enforce ownership.
-    if record is None or record.status in {"running", "queued", "pending"}:
+    # Only the detail read can display a receipt. A queue row alone must not
+    # authorize an abort, checkpoint operation, or artifact read.
+    if include_queue_receipt and (
+        record is None or record.status in {"running", "queued", "pending"}
+    ):
         record = await _queue_interruption_receipt(run_id, tenant, record)
     if record is None:
         raise HTTPException(status_code=404, detail="Run not found")
@@ -153,7 +154,9 @@ async def _authorize_run_owner(
 ):
     run_id = request.path_params.get("run_id")
     if run_id:
-        record = await _load_run(run_id, tenant)
+        record = await _load_run(
+            run_id, tenant, include_queue_receipt=request.scope.get("endpoint") is get_run
+        )
         # Owner-only, deliberately: even a privileged role may not read
         # another user's run in the same tenant (pinned by
         # test_inc56_task_owner_isolation and the enterprise admission
@@ -274,7 +277,7 @@ async def get_platform_model_status(tenant: str = Depends(resolve_tenant)):
 @router.get("/{run_id}", response_model=RunDetailResponse)
 async def get_run(run_id: str, tenant: str = Depends(resolve_tenant)):
     """Fetch a run's detail (tenant-scoped)."""
-    record = await _load_run(run_id, tenant)
+    record = await _load_run(run_id, tenant, include_queue_receipt=True)
     # FF-R1 P5-FIX — every detail field below passes the ONE
     # sanitizer (``sanitize_detail``), whatever the record's
     # provenance (live run store, restart hydration, persisted
