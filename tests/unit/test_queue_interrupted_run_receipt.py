@@ -1,10 +1,13 @@
 """A reaped queue lease must leave an honest, owner-only linked receipt."""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
-from fastapi import FastAPI
+import psycopg
+import pytest
+from fastapi import FastAPI, HTTPException
 
 from forgeflow.api.dependencies import get_current_user
 from forgeflow.api.hub_deps import resolve_tenant
@@ -60,3 +63,36 @@ async def test_interrupted_queue_run_link_only_serves_owner_and_never_invents_ev
         assert (await client.get(f"/runs/{run_id}")).status_code == 404
         identity.update(user="fixture-owner", tenant="other-tenant")
         assert (await client.get(f"/runs/{run_id}")).status_code == 404
+
+
+async def test_supplemental_queue_connection_failure_keeps_known_run_and_unknown_retries(
+    monkeypatch,
+):
+    current = SimpleNamespace(tenant_id="fixture-tenant", status="running")
+    workspace_read = AsyncMock(return_value=current)
+    monkeypatch.setattr(runs, "load_run_header", workspace_read)
+
+    def unavailable(tenant_id, run_id):
+        raise psycopg.OperationalError("simulated test-only backend diagnostic")
+
+    queue = SimpleNamespace(find_interrupted_run=unavailable)
+    monkeypatch.setattr("forgeflow.queue.store.get_task_queue_store", lambda: queue)
+    assert await runs._load_run("fixture-run", "fixture-tenant") is current
+
+    workspace_read.return_value = None
+    with pytest.raises(HTTPException) as error:
+        await runs._load_run("fixture-run", "fixture-tenant")
+    assert error.value.status_code == 503
+    assert "simulated test-only backend diagnostic" not in error.value.detail
+
+
+async def test_unexpected_queue_lookup_programming_error_is_not_hidden(monkeypatch):
+    monkeypatch.setattr(runs, "load_run_header", AsyncMock(return_value=None))
+
+    def bug(tenant_id, run_id):
+        raise TypeError("synthetic programmer error")
+
+    queue = SimpleNamespace(find_interrupted_run=bug)
+    monkeypatch.setattr("forgeflow.queue.store.get_task_queue_store", lambda: queue)
+    with pytest.raises(TypeError, match="synthetic programmer error"):
+        await runs._load_run("fixture-run", "fixture-tenant")

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import contextlib
 import logging
 import re
+from dataclasses import replace
 from collections.abc import AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -86,10 +86,21 @@ def _redact_tool_invocations(invs: object) -> object:
 
 async def _queue_interruption_receipt(run_id: str, tenant: str, record):
     """Project the known queue outcome without creating or replaying a workflow."""
+    from psycopg import InterfaceError, OperationalError
+
     from forgeflow.queue.store import INTERRUPTED_RUN_DIAGNOSTIC, get_task_queue_store
     from forgeflow.runtime.orchestrator import RunRecord
 
-    row = await asyncio.to_thread(get_task_queue_store().find_interrupted_run, tenant, run_id)
+    try:
+        row = await asyncio.to_thread(
+            get_task_queue_store().find_interrupted_run, tenant, run_id
+        )
+    except (OperationalError, InterfaceError, ConnectionError, TimeoutError):
+        # The supplemental lookup cannot erase a known record or fabricate a
+        # not-found verdict. Do not return or log connection diagnostics.
+        if record is not None:
+            return record
+        raise HTTPException(status_code=503, detail="Run availability could not be verified yet") from None
     if row is None:
         return record
     completed_at = row.updated_at.isoformat() if row.updated_at else None
