@@ -494,6 +494,7 @@ export function LiveRunsView() {
                   ledger={part.engineering}
                   hasDeliverable={hasDeliverableContent}
                   degrade={degrade}
+                  toolOutputRedacted={real?.tool_output_redacted}
                   stageCount={stageCount}
                   doneStageCount={doneStageCount}
                   costFacts={costFacts}

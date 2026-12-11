@@ -36,7 +36,7 @@ from forgeflow.runtime.orchestrator import (
     run_task,
 )
 from forgeflow.runtime.token_stream import get_token_registry
-from forgeflow.workspace.detail import sanitize_detail
+from forgeflow.workspace.detail import sanitize_detail, tool_output_was_redacted
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +267,7 @@ async def get_run(run_id: str, tenant: str = Depends(resolve_tenant)):
         # INC12 A1 — the run's real tool invocations. ``getattr`` keeps a
         # pre-INC12 record (no attribute) from breaking the endpoint; it
         # degrades honestly to ``[]`` rather than inventing anything.
+        tool_output_redacted=tool_output_was_redacted(record),
         tool_invocations=sanitize_detail(
             _redact_tool_invocations(list(getattr(record, "tool_invocations", None) or []))
         ),

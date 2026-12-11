@@ -20,6 +20,7 @@ import { useRunDetail } from '../../api/hooks'
 import { useRunEvents } from '../../hooks/useRunEvents'
 import { artifactFinalAnswer, deriveArtifacts, deriveMissingInputs } from '../runs/realRun'
 import { ResultMarkdown } from '../runs/ResultMarkdown'
+import { RunOutputPrivacyNotice } from '../runs/RunOutputPrivacyNotice'
 import { chatTraceView } from './chat'
 import type { ChatTurn } from './chat'
 import { ChatExecTrace } from './ChatExecTrace'
@@ -73,6 +74,7 @@ export function ChatAgentTurn({
       <ChatAvatar />
       <div className="chat-bubble chat-bubble-agent">
         <ChatExecTrace view={view} runId={runId ?? undefined} onInspect={onInspect} />
+        <RunOutputPrivacyNotice visible={settled && detail.data?.tool_output_redacted} />
         {reply && (
           <div className="chat-agent-reply" data-testid="chat-agent-reply"><ResultMarkdown source={reply} /></div>
         )}

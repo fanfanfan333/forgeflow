@@ -31,6 +31,7 @@ __all__ = [
     "build_detail",
     "restore_detail",
     "sanitize_detail",
+    "tool_output_was_redacted",
 ]
 
 DETAIL_VERSION = 1
@@ -56,6 +57,7 @@ _INVOCATION_KEYS = (
     "step_id",
     "run_id",
     "actor_user_id",
+    "output_redacted",
     "degraded",
     "reason",
 )
@@ -94,6 +96,18 @@ def _size(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
 
 
+def tool_output_was_redacted(record: Any) -> bool:
+    """Return only observed masking, including on a clipped, restored run."""
+    run_id = getattr(record, "run_id", None)
+    return getattr(record, "tool_output_redacted", False) is True or any(
+        isinstance(row, dict)
+        and bool(run_id)
+        and row.get("run_id") == run_id
+        and row.get("output_redacted") is True
+        for row in (getattr(record, "tool_invocations", None) or [])
+    )
+
+
 def build_detail(record: Any, *, max_bytes: int = MAX_DETAIL_BYTES) -> dict[str, Any]:
     """Project ``record``'s detail into a bounded, JSON-safe dict."""
     steps = [_pick(s, _STEP_KEYS) for s in (getattr(record, "steps", None) or [])][:_MAX_STEPS]
@@ -110,6 +124,7 @@ def build_detail(record: Any, *, max_bytes: int = MAX_DETAIL_BYTES) -> dict[str,
         "version": DETAIL_VERSION,
         "steps": steps,
         "tool_invocations": invocations,
+        "tool_output_redacted": tool_output_was_redacted(record),
         "observations": observations,
         "errors": errors,
         "plan": _section(record, "plan"),
@@ -253,6 +268,8 @@ def restore_detail(record: Any, detail: dict[str, Any] | None) -> bool:
     errors = detail.get("errors")
     if isinstance(steps, list):
         record.steps = [dict(s) for s in steps if isinstance(s, dict)]
+    if detail.get("tool_output_redacted") is True:
+        record.tool_output_redacted = True
     if isinstance(invocations, list):
         record.tool_invocations = [dict(i) for i in invocations if isinstance(i, dict)]
     if isinstance(observations, list):

@@ -63,6 +63,7 @@ import { deriveEvidenceSummary, isPlatformToolId, outcomeMeta } from './realRun'
 import type { DegradeNotice, RunMissingInput } from './realRun'
 import { workflowTypeLabel } from './roles'
 import { ResultHeadline } from './ResultHeadline'
+import { RunOutputPrivacyNotice } from './RunOutputPrivacyNotice'
 import { ResultEnvStatus } from './ResultEnvStatus'
 import { ResultBlockers } from './ResultBlockers'
 import { ResultContextActions } from './ResultContextActions'
@@ -141,6 +142,7 @@ export type ResultPanelProps = {
    * 且**不再**渲染既有的 `result-no-deliverable`（同一件事只说一遍）；段② 亦优先采用其 `label`。
    */
   degrade: DegradeNotice
+  toolOutputRedacted?: boolean
   /** INC21 / G3 —— 本次运行的真实步数（`realStages.length`），段① 完成度与页脚「步骤 M」用。 */
   stageCount: number
   /** INC21 / G3 —— 其中已完成（`status === 'done'`）的步数，用于段①「已完成 M / 共 N 步」。 */
@@ -228,6 +230,7 @@ export function ResultPanel({
   ledger,
   hasDeliverable,
   degrade,
+  toolOutputRedacted,
   stageCount,
   doneStageCount,
   costFacts,
@@ -320,6 +323,8 @@ export function ResultPanel({
           {label}
         </span>
       </div>
+
+      <RunOutputPrivacyNotice visible={!loading && !errorLabel && toolOutputRedacted} />
 
       {loading ? (
         <ResultSkeleton />

@@ -101,6 +101,7 @@ class RunDetailResponse(BaseModel):
     #: ``error`` / ``unavailable`` / ``refused`` / ``skipped`` is recorded with a
     #: reason. Additive; the default keeps pre-INC12 records valid.
     tool_invocations: list[dict[str, Any]] = Field(default_factory=list)
+    tool_output_redacted: bool = False
     #: INC12 A5 — **who initiated this run** (the first acceptance question:
     #: "谁发起的？ → user_id / tenant_id / role"). Additive; the defaults match
     #: ``RequestContext``'s, so a pre-A5 record degrades honestly to these

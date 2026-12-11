@@ -2184,6 +2184,8 @@ class RunRecord:
     #: store is process-lifetime and hub runs are **not** persisted, so this does
     #: not survive a restart.
     tool_invocations: list[dict[str, Any]] = field(default_factory=list)
+    # Preserved when the persisted invocation list was clipped.
+    tool_output_redacted: bool = False
     #: INC12 A5 (additive, default-safe): **who initiated this run** — the
     #: actor's ``user_id`` and ``role``, i.e. the truth source for the first of
     #: the "what counts as enterprise-grade" acceptance questions

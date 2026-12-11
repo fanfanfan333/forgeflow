@@ -34,6 +34,7 @@ import { useRunEvents } from '../../hooks/useRunEvents'
 import { roleConfigFor } from '../../home/roleConfig'
 import { WorkspaceLiveStrip } from './WorkspaceLiveStrip'
 import { InlineAnswer } from './InlineAnswer'
+import { RunOutputPrivacyNotice } from './RunOutputPrivacyNotice'
 import { InlineArtifacts } from './InlineArtifacts'
 import { FollowUpComposer } from './FollowUpComposer'
 import { runStepData } from './conversation'
@@ -181,6 +182,7 @@ export function InlineSessionPanel({
       )}
 
       {/* 打字机最终答案（纯展示 deltas；无 SSE 时由 `artifactFinalAnswer` 兜底，T6）。 */}
+      <RunOutputPrivacyNotice visible={terminal && detail.data?.tool_output_redacted} />
       <InlineAnswer deltas={shownDeltas} streaming={deltas.streaming} />
 
       {/* INC54 §六 —— 产物卡片（文件名 + 打开 + 下载），与 `/tasks/$runId` 同一份产物。

@@ -723,6 +723,7 @@ export type RunDetail = {
   llm?: RunLLM
   loop?: Record<string, unknown>
   tool_invocations?: RunToolInvocation[]
+  tool_output_redacted?: boolean
   actor_user_id?: string
   actor_role?: string
   tenant_id?: string | null
